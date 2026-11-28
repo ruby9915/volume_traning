@@ -3,9 +3,10 @@
 중간보고서 HWPML의 HEAD(글자·문단·테두리 모양)를 그대로 쓰고, 본문만 4장으로 바꾼다.
 그래서 삽입한 뒤의 표·문단 모양이 1~3장과 같다.
 
-usage: make_ch4.py <report.hml> <fdd_dir> <out.hml> [--list] [--keep-norm]
+usage: make_ch4.py <report.hml> <fdd_dir> <out.hml> [<app7.hml>] [--list] [--keep-norm]
   <report.hml> : dump_hml.py 로 꺼낸 중간보고서 HWPML
   <fdd_dir>    : fdd1.png ~ fdd3.png (fdd.py + shots.sh 로 만든 2배율 PNG)
+  <app7.hml>   : 주면 [별첨 7]에 덧붙일 "(4) 논리적 설계 결과와 현행 시스템의 차이" 조각도 만든다 (final.py 가 [별첨 8] 앞에 넣음)
   --list       : (5) 최종 릴레이션 스키마를 상자(표) 대신 문단으로
   --keep-norm  : 정규화 표를 쪽 경계에서 나누지 않음 — 한글에서 표가 다음 쪽으로 밀리며 캡션과 떨어지므로 쓰지 말 것
 """
@@ -20,6 +21,7 @@ sys.path.insert(0, HERE)
 import content as C  # noqa: E402
 
 report, fdd_dir, out_path = sys.argv[1:4]
+app7_path = sys.argv[4] if len(sys.argv) > 4 and not sys.argv[4].startswith("--") else None
 FINAL_AS_BOX = "--list" not in sys.argv
 NORM_BREAK = "None" if "--keep-norm" in sys.argv else "Table"   # 정규화 표를 쪽 경계에서 나눌지
 
@@ -38,6 +40,7 @@ TABLE_W = 48000
 
 src = open(report, encoding="utf-8").read()
 head = src[src.index("<HEAD"):src.index("</HEAD>") + len("</HEAD>")]
+head_plain = re.sub(r"<BINDATALIST.*?</BINDATALIST>", "", head, flags=re.S)   # 그림 없는 조각(app7)용 — 원본 모양 그대로
 decl = src[:src.index("<HWPML")]
 hwpml_open = re.match(r"<HWPML[^>]*>", src[src.index("<HWPML"):]).group(0)
 
@@ -205,18 +208,21 @@ for i, n in enumerate(C.NORMALIZATION, start=1):
         [th(0, 4, WN[0], "FDD", height=pic_h + 300),
          cell(1, 4, wide, p(f'<TEXT CharShape="{CS_CTRL}">{pic}<CHAR/></TEXT>', PS_LEFT), colspan=2, height=pic_h + 300)],
     ]
+    n_nf = len(n["nf"])   # 1NF·2NF·3NF·BCNF
     for j, (nf, t) in enumerate(n["nf"]):
         r = 5 + j
-        row = [th(0, r, WN[0], "정규형", rowspan=3, height=846)] if j == 0 else []
+        row = [th(0, r, WN[0], "정규형", rowspan=n_nf, height=282 * n_nf)] if j == 0 else []
         row += [td(1, r, WN[1], nf, center=True), td(2, r, WN[2], t)]
         rows.append(row)
-    parts += [caption(f"<표 {41 + i}> {n['name']} 릴레이션의 정규화 내용"), table(rows, 3, page_break=NORM_BREAK, height=pic_h + 3600), SPACER]
+    parts += [caption(f"<표 {41 + i}> {n['name']} 릴레이션의 정규화 내용"),
+              table(rows, 3, page_break=NORM_BREAK, height=pic_h + 2400 + 400 * n_nf), SPACER]
 parts.append(body(C.S4_CLOSING))
 
-parts += [section("(5) 최종 릴레이션 스키마"), body(C.S5_TEXT)]
+parts += [section("(5) 최종 릴레이션 스키마"), body(C.S5_TEXT), caption("<표 45> 최종 릴레이션 스키마")]
 if FINAL_AS_BOX:  # 쪽 경계에서 셀 안의 문단이 나뉘도록 PageBreak="Cell"
     lines = "".join(cell_p(schema(s, CS_CELL, CS_CELL_U), PS_LEFT) for _, s, _ in C.SIMPLIFIED)
-    parts += [table([[cell(0, 0, TABLE_W, lines, height=20 * 300)]], 1, page_break="Cell", height=20 * 300), SPACER]
+    box_h = len(C.SIMPLIFIED) * 300
+    parts += [table([[cell(0, 0, TABLE_W, lines, height=box_h)]], 1, page_break="Cell", height=box_h), SPACER]
 else:
     parts += [p(schema(s, CS_BODY, CS_BODY_U), PS_LEFT) for _, s, _ in C.SIMPLIFIED]
 
@@ -225,7 +231,7 @@ rows = [[th(i, 0, w, h) for i, (h, w) in enumerate(zip(["No", "제약조건", "�
 for r, (t, kind, rel) in enumerate(C.CONSTRAINTS, start=1):
     rows.append([td(0, r, WC[0], str(r), center=True), td(1, r, WC[1], t), td(2, r, WC[2], kind, center=True),
                  td(3, r, WC[3], rel, center=True)])
-parts += [section("(6) 무결성 제약조건 정의"), body(C.S6_TEXT), caption("<표 45> 무결성 제약조건"), table(rows, 4), SPACER,
+parts += [section("(6) 무결성 제약조건 정의"), body(C.S6_TEXT), caption("<표 46> 무결성 제약조건"), table(rows, 4), SPACER,
           body(C.S6_NOTE)]
 # 끼워 넣을 때 조각의 마지막 문단은 커서가 있던 문단("별첨")과 합쳐진다.
 # 그래서 장 제목 모양의 빈 문단으로 끝내, 합쳐진 뒤에도 "별첨"이 원래 모양(쪽 나눔 포함)을 갖게 한다.
@@ -241,3 +247,34 @@ import xml.dom.minidom  # noqa: E402
 xml.dom.minidom.parseString(re.sub(r"^<\?xml[^>]*\?>", "", doc).encode("utf-8"))  # 형식 오류면 여기서 멈춘다
 open(out_path, "w", encoding="utf-8").write(doc)
 print("fragment:", len(doc), "chars;", "paragraphs:", len(parts), "tables:", doc.count("<TABLE"), "pictures:", doc.count("<PICTURE"))
+
+# ---------------------------------------------------------------- [별첨 7] (4)
+# 중간보고서 [별첨 7]의 "(3) 현행 시스템과 달라지는 점" 표와 같은 모양으로 만든다:
+#   소제목 = 문단 13 + 굵은 글자 13, 표 문단 = 문단 13 안에 '글자처럼 취급' 표(너비 48150, 셀 단위로 나눔).
+if app7_path:
+    PS_APP, CS_APP_SUB = 13, 13
+    APP_W = 48150
+    WA = [9300, 16600, 15600, 6650]   # 항목·근거 칸이 한 줄에 들어가는 너비
+    assert sum(WA) == APP_W
+    a_rows = [[th(i, 0, w, h) for i, (h, w) in enumerate(zip(["항목", "현행 시스템", "이번 설계", "근거"], WA))]]
+    for r, (item, cur, new, basis) in enumerate(C.APP7_ROWS, start=1):
+        a_rows.append([td(0, r, WA[0], item, center=True), td(1, r, WA[1], cur), td(2, r, WA[2], new),
+                       td(3, r, WA[3], basis, center=True)])
+    _z[0] += 1
+    a_table = p(
+        f'<TEXT CharShape="{CS_CTRL}"><TABLE BorderFill="{BF_CELL}" CellSpacing="0" ColCount="4" PageBreak="Cell" '
+        f'RepeatHeader="true" RowCount="{len(a_rows)}"><SHAPEOBJECT InstId="{inst()}" Lock="false" NumberingType="Table" '
+        f'ZOrder="{_z[0]}"><SIZE Height="{len(a_rows) * 900}" HeightRelTo="Absolute" Protect="false" Width="{APP_W}" '
+        'WidthRelTo="Absolute"/><POSITION AffectLSpacing="false" AllowOverlap="false" FlowWithText="true" '
+        'HoldAnchorAndSO="false" HorzAlign="Left" HorzOffset="0" HorzRelTo="Para" TreatAsChar="true" VertAlign="Top" '
+        'VertOffset="0" VertRelTo="Para"/><OUTSIDEMARGIN Bottom="141" Left="141" Right="141" Top="141"/></SHAPEOBJECT>'
+        '<INSIDEMARGIN Bottom="150" Left="150" Right="150" Top="150"/>'
+        + "".join(f"<ROW>{''.join(r)}</ROW>" for r in a_rows) + "</TABLE><CHAR/></TEXT>", PS_APP)
+    a_parts = [p(text(C.APP7_HEADING, CS_APP_SUB), PS_APP), body(C.APP7_TEXT), a_table, SPACER, body(C.APP7_NOTE),
+               # 마지막 빈 문단은 커서가 있던 "[별첨 8]" 제목 문단과 합쳐진다 — 그 제목의 모양으로 끝낸다
+               p(f'<TEXT CharShape="{CS_SECTION}"/>', PS_SECTION)]
+    a_doc = (decl + hwpml_open + head_plain + '<BODY><SECTION Id="0">' + "".join(a_parts)
+             + "</SECTION></BODY><TAIL></TAIL></HWPML>")
+    xml.dom.minidom.parseString(re.sub(r"^<\?xml[^>]*\?>", "", a_doc).encode("utf-8"))
+    open(app7_path, "w", encoding="utf-8").write(a_doc)
+    print("app7 fragment:", len(a_doc), "chars;", "paragraphs:", len(a_parts), "rows:", len(a_rows))

@@ -13,13 +13,21 @@ import content as C  # noqa: E402
 
 
 def fdd_svg(spec):
-    """returns (svg, width, height). 결정자 상자(왼쪽) → 종속 속성 상자(오른쪽). back = 대체키 → 기본키(점선)."""
-    keys, deps, back = spec["key"], list(spec["deps"]), spec.get("back")
-    if back:  # 대체키를 맨 위로 올려 되돌아가는 화살표가 다른 선과 겹치지 않게 한다
-        deps.remove(back)
-        deps.insert(0, back)
+    """returns (svg, width, height). 결정자 상자(왼쪽) → 종속 속성 상자(오른쪽).
+
+    backs = 대체키(후보 키) 목록. 각 항목은 속성 이름의 리스트이고, 대체키 → 기본키를 점선 화살표로 그린다.
+    대체키 속성은 맨 위로 올리고, 화살표마다 높이가 다른 통로(lane)를 써서 선이 서로 겹치지 않게 한다.
+      - 첫 대체키가 속성 하나면 그 상자 위쪽 가운데에서 바로 올라간다.
+      - 나머지(복합 대체키 포함)는 상자 오른쪽의 ']' 묶음 표시에서 나와 오른쪽으로 돌아 올라간다.
+    """
+    keys, deps = spec["key"], list(spec["deps"])
+    backs = [list(b) for b in spec.get("backs", [])]
+    ordered = [a for b in backs for a in b]
+    deps = ordered + [d for d in deps if d not in ordered]
+    n = len(backs)
     bh, gap, kw, dw, mid = 30, 10, 112, 150, 110
-    top = 30 if back else 14
+    lane = [10 + 14 * (n - 1 - k) for k in range(n)]   # k=0 이 가장 낮은(상자에 가까운) 통로
+    top = (lane[0] + 18) if n else 14
     list_h = len(deps) * bh + (len(deps) - 1) * gap
     composite = len(keys) > 1
     key_h = len(keys) * bh + (len(keys) - 1) * 8 + (20 if composite else 0)
@@ -28,7 +36,8 @@ def fdd_svg(spec):
     kx = 16
     key_w = kw + (20 if composite else 0)
     dx = kx + key_w + mid
-    width = dx + dw + 16
+    side = [k for k, b in enumerate(backs) if not (k == 0 and len(b) == 1)]   # 오른쪽으로 도는 화살표
+    width = dx + dw + 16 + (14 * len(side) + 6 if side else 0)
     ky = top + (body_h - key_h) / 2
     dy0 = top + (body_h - list_h) / 2
 
@@ -56,10 +65,23 @@ def fdd_svg(spec):
         y = dy0 + i * (bh + gap)
         box(dx, y, dw, bh, d)
         out.append(f'<line x1="{sx}" y1="{sy}" x2="{dx - 2}" y2="{y + bh / 2}" stroke="#222" stroke-width="1.1" marker-end="url(#a)"/>')
-    if back:
-        bx, kcx = dx + dw / 2, kx + key_w / 2
-        out.append(f'<path d="M{bx},{dy0} L{bx},12 L{kcx},12 L{kcx},{ky - 2}" fill="none" stroke="#222" '
-                   f'stroke-width="1.1" stroke-dasharray="5 3" marker-end="url(#a)"/>')
+    kcx = kx + key_w / 2
+    dash = 'fill="none" stroke="#222" stroke-width="1.1" stroke-dasharray="5 3" marker-end="url(#a)"'
+    first = 0
+    for k, b in enumerate(backs):
+        x_down = kcx + 14 * (n - 1) - 28 * k   # 기본키 상자로 내려오는 x (안쪽 통로일수록 오른쪽)
+        y0 = dy0 + first * (bh + gap)
+        y1 = dy0 + (first + len(b) - 1) * (bh + gap) + bh
+        if k not in side:
+            bx = dx + dw / 2
+            out.append(f'<path d="M{bx},{y0} L{bx},{lane[k]} L{x_down},{lane[k]} L{x_down},{ky - 2}" {dash}/>')
+        else:
+            bxr = dx + dw + 6                       # ']' 묶음 표시
+            rx = bxr + 14 * (side.index(k) + 1)
+            ym = (y0 + y1) / 2
+            out.append(f'<path d="M{bxr - 4},{y0} L{bxr},{y0} L{bxr},{y1} L{bxr - 4},{y1}" fill="none" stroke="#222" stroke-width="1.1"/>')
+            out.append(f'<path d="M{bxr},{ym} L{rx},{ym} L{rx},{lane[k]} L{x_down},{lane[k]} L{x_down},{ky - 2}" {dash}/>')
+        first += len(b)
     out.append("</svg>")
     return "".join(out), int(width), int(height)
 
