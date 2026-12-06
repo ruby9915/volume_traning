@@ -534,6 +534,8 @@ def _make_v8_db(path) -> None:
     conn = _connect(path)
     try:
         conn.execute("DROP VIEW set_indirect")
+        conn.execute("DROP VIEW set_target_volume")  # v12 — set_volume에 기대는 VIEW
+        conn.execute("DROP VIEW set_target")
         conn.execute("DROP VIEW set_volume")
         conn.execute("DROP INDEX idx_set_machine")
         conn.execute("ALTER TABLE workout_set DROP COLUMN machine_id")
@@ -576,6 +578,8 @@ def _add_v8_machine_exercise(conn, name_ko: str, machine_model: str, **factors) 
 
 
 _V8_FIXTURE_VOLUME = 60 * 12 + 70 * 10 + 70 * 9 + 100 * 5
+# v10 데이터 단계(§17.2)가 이 fixture의 세트 4개를 카드에 담으며 남기는 로그
+_V8_FIXTURE_CARDS_LOG = "set cards assigned: 4 sets"
 
 
 def _total_volume(conn) -> float:
@@ -594,7 +598,7 @@ def test_migrate_v8_to_v9_moves_exercise_machine_to_sets(tmp_path, env):
         conn.close()
 
     log = init_db(path)
-    assert log == ["set machines backfilled: 3"], log
+    assert log == ["set machines backfilled: 3", _V8_FIXTURE_CARDS_LOG], log
     conn = _connect(path)
     try:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
@@ -642,6 +646,7 @@ def test_migrate_v9_merges_machine_named_custom_exercise(tmp_path, env):
     assert log == [
         "set machines backfilled: 3",
         "machine exercise merged: 해머 mts 로우 -> 아이소 래터럴 로우 (3 sets)",
+        _V8_FIXTURE_CARDS_LOG,
     ], log
     conn = _connect(path)
     try:
@@ -679,6 +684,7 @@ def test_migrate_v9_keeps_custom_when_volume_factors_differ(tmp_path, env):
     assert log == [
         "set machines backfilled: 3",
         "machine exercise kept (volume factors differ): 해머 mts 로우",
+        _V8_FIXTURE_CARDS_LOG,
     ], log
     conn = _connect(path)
     try:
@@ -700,11 +706,271 @@ def test_v9_half_applied_restart_recovers(tmp_path, env):
         conn.commit()
     finally:
         conn.close()
-    assert init_db(path) == ["set machines backfilled: 3"]
+    assert init_db(path) == ["set machines backfilled: 3", _V8_FIXTURE_CARDS_LOG]
     conn = _connect(path)
     try:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(workout_set)").fetchall()]
         assert cols.count("machine_id") == 1
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+# ---- 마이그레이션 v9 → v10 --------------------------------------------------
+
+
+def _make_v9_db(path: str) -> None:
+    """현재 스키마로 만든 뒤 v10 컬럼을 지워 v9 상태를 흉내 낸다."""
+    init_db(path)
+    conn = _connect(path)
+    try:
+        conn.execute("DROP VIEW IF EXISTS set_indirect")
+        conn.execute("DROP VIEW IF EXISTS set_target_volume")  # v12 — set_volume에 기대는 VIEW
+        conn.execute("DROP VIEW IF EXISTS set_target")
+        conn.execute("DROP VIEW IF EXISTS set_volume")
+        conn.execute("ALTER TABLE workout_set DROP COLUMN is_one_arm")
+        conn.execute("ALTER TABLE workout_set DROP COLUMN block_key")
+        conn.execute("PRAGMA user_version = 9")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _add_v9_sets(conn) -> tuple[int, int]:
+    admin = conn.execute("SELECT id FROM user ORDER BY id LIMIT 1").fetchone()[0]
+    ex = {
+        r["name_ko"]: (r["id"], r["default_target_id"])
+        for r in conn.execute(
+            "SELECT id, name_ko, default_target_id FROM exercise WHERE name_ko IN (?, ?, ?)",
+            ("스트레이트 암 풀다운", "풀업", "덤벨 컬"),
+        ).fetchall()
+    }
+    sessions = []
+    for date, order in (
+        ("2026-11-04", ["스트레이트 암 풀다운", "풀업", "풀업", "스트레이트 암 풀다운", "덤벨 컬"]),
+        ("2026-11-05", ["풀업", "풀업"]),
+    ):
+        sid = conn.execute(
+            "INSERT INTO workout_session (date, user_id) VALUES (?, ?)", (date, admin)
+        ).lastrowid
+        sessions.append(sid)
+        for i, name in enumerate(order, start=1):
+            conn.execute(
+                "INSERT INTO workout_set (session_id, exercise_id, set_index, weight_kg, reps, target_id)"
+                " VALUES (?, ?, ?, 10, 10, ?)",
+                (sid, ex[name][0], i, ex[name][1]),
+            )
+    conn.commit()
+    return sessions[0], sessions[1]
+
+
+def test_migrate_v9_to_v10_assigns_cards_in_input_order(tmp_path, env):
+    path = str(tmp_path / "v9.db")
+    _make_v9_db(path)
+    conn = _connect(path)
+    try:
+        assert not {"is_one_arm", "block_key"} & _columns(conn, "workout_set")
+        first, second = _add_v9_sets(conn)
+    finally:
+        conn.close()
+
+    assert init_db(path) == ["set cards assigned: 7 sets"]
+    conn = _connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert {"is_one_arm", "block_key"} <= _columns(conn, "workout_set")
+        keys = [
+            r[0] for r in conn.execute(
+                "SELECT block_key FROM workout_set WHERE session_id = ? ORDER BY set_index", (first,)
+            ).fetchall()
+        ]
+        # 암풀다운 / 풀업×2 / 암풀다운 / 덤벨 컬 → 카드 4장, 풀업 두 세트만 같은 카드
+        assert len(set(keys)) == 4 and keys[1] == keys[2] and keys[0] != keys[3]
+        other = {
+            r[0] for r in conn.execute(
+                "SELECT block_key FROM workout_set WHERE session_id = ?", (second,)
+            ).fetchall()
+        }
+        assert len(other) == 1 and not other & set(keys), "세션이 다르면 카드도 다르다"
+        # 기존 세트는 전부 양팔 — 볼륨 불변 (덤벨 컬은 배수 2)
+        assert conn.execute("SELECT SUM(is_one_arm) FROM workout_set").fetchone()[0] == 0
+        assert conn.execute("SELECT SUM(volume_kg) FROM set_volume").fetchone()[0] == 6 * 100 + 200
+    finally:
+        conn.close()
+    assert init_db(path) == [], "데이터 단계는 한 번"
+
+
+def test_v10_half_applied_restart_recovers(tmp_path, env):
+    """컬럼 하나만 추가되고 버전 기록 전에 죽은 상태에서 재기동해도 끝까지 간다."""
+    path = str(tmp_path / "half.db")
+    _make_v9_db(path)
+    conn = _connect(path)
+    try:
+        _add_v9_sets(conn)
+        conn.execute("ALTER TABLE workout_set ADD COLUMN block_key TEXT")
+        conn.commit()
+    finally:
+        conn.close()
+    assert init_db(path) == ["set cards assigned: 7 sets"]
+    conn = _connect(path)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(workout_set)").fetchall()]
+        assert cols.count("block_key") == 1 and cols.count("is_one_arm") == 1
+        assert conn.execute("SELECT COUNT(*) FROM workout_set WHERE block_key IS NULL").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+# ---- 마이그레이션 v10 → v11 (§18 보조 머신 종목) ---------------------------------
+
+
+def _make_v10_db(path: str) -> None:
+    """현재 스키마로 만든 뒤 v11 컬럼을 지우고 어시스티드 종목을 v10 시드 값으로 되돌린다."""
+    init_db(path)
+    conn = _connect(path)
+    try:
+        conn.execute("DROP VIEW IF EXISTS set_indirect")
+        conn.execute("DROP VIEW IF EXISTS set_target_volume")  # v12 — set_volume에 기대는 VIEW
+        conn.execute("DROP VIEW IF EXISTS set_target")
+        conn.execute("DROP VIEW IF EXISTS set_volume")
+        conn.execute("ALTER TABLE exercise DROP COLUMN is_assisted")
+        conn.execute(
+            "UPDATE exercise SET bodyweight_factor = 0.5, aliases = '어시스트 딥스,딥스 어시스트 머신'"
+            " WHERE name_ko = '어시스티드 딥스'"
+        )
+        conn.execute(
+            "UPDATE exercise SET bodyweight_factor = 0.5, aliases = '내가 붙인 별칭'"
+            " WHERE name_ko = '어시스티드 풀업'"
+        )
+        conn.execute("PRAGMA user_version = 10")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_migrate_v10_to_v11_marks_assisted_exercises(tmp_path, env):
+    path = str(tmp_path / "v10.db")
+    _make_v10_db(path)
+    conn = _connect(path)
+    try:
+        assert "is_assisted" not in _columns(conn, "exercise")
+        admin = conn.execute("SELECT id FROM user ORDER BY id LIMIT 1").fetchone()[0]
+        conn.execute(
+            "INSERT INTO body_weight_log (user_id, date, weight_kg) VALUES (?, '2026-07-21', 72)", (admin,)
+        )
+        sid = conn.execute(
+            "INSERT INTO workout_session (date, user_id) VALUES ('2026-11-10', ?)", (admin,)
+        ).lastrowid
+        for i, (name, weight, reps) in enumerate(
+            (("어시스티드 딥스", 20, 10), ("어시스티드 딥스", 30, 8), ("머신 딥스", 50, 10), ("딥스", 0, 7)),
+            start=1,
+        ):
+            ex = conn.execute(
+                "SELECT id, default_target_id FROM exercise WHERE name_ko = ?", (name,)
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO workout_set (session_id, exercise_id, set_index, weight_kg, reps, target_id,"
+                " block_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (sid, ex["id"], i, weight, reps, ex["default_target_id"], f"k{i}"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert init_db(path) == ["assisted exercises marked: 어시스티드 딥스, 어시스티드 풀업"]
+    conn = _connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        rows = {
+            r["name_ko"]: r
+            for r in conn.execute(
+                "SELECT name_ko, is_assisted, bodyweight_factor, aliases FROM exercise"
+                " WHERE name_ko IN ('어시스티드 딥스', '어시스티드 풀업', '머신 딥스', '딥스')"
+            ).fetchall()
+        }
+        assert (rows["어시스티드 딥스"]["is_assisted"], rows["어시스티드 딥스"]["bodyweight_factor"]) == (1, 1.0)
+        assert (rows["어시스티드 풀업"]["is_assisted"], rows["어시스티드 풀업"]["bodyweight_factor"]) == (1, 1.0)
+        assert (rows["머신 딥스"]["is_assisted"], rows["딥스"]["is_assisted"]) == (0, 0)
+        dips_aliases = rows["어시스티드 딥스"]["aliases"].split(",")
+        assert dips_aliases[:2] == ["어시스트 딥스", "딥스 어시스트 머신"] and "서포트 딥스" in dips_aliases
+        assert len(dips_aliases) == len(set(dips_aliases))
+        # 앱에서 고쳐 둔 별칭은 남기고 새 별칭을 뒤에 붙인다
+        pull_aliases = rows["어시스티드 풀업"]["aliases"].split(",")
+        assert pull_aliases[0] == "내가 붙인 별칭" and "서포트 풀업" in pull_aliases
+        volumes = [
+            r[0] for r in conn.execute(
+                "SELECT sv.volume_kg FROM set_volume sv JOIN workout_set ws ON ws.id = sv.set_id"
+                " ORDER BY ws.set_index"
+            ).fetchall()
+        ]
+        # (72−20)×10, (72−30)×8 — 예전 식은 (20+36)×10=560, (30+36)×8=528. 다른 종목은 그대로
+        assert volumes == [520, 336, 500, 504]
+    finally:
+        conn.close()
+    assert init_db(path) == [], "데이터 단계는 한 번"
+
+
+def test_v11_keeps_admin_edits_on_restart(tmp_path, env):
+    """v11에서 관리자가 보조 머신 표시를 끈 종목을 재기동이 다시 켜지 않는다."""
+    path = str(tmp_path / "v11.db")
+    init_db(path)
+    conn = _connect(path)
+    try:
+        conn.execute("UPDATE exercise SET is_assisted = 0 WHERE name_ko = '어시스티드 풀업'")
+        conn.commit()
+    finally:
+        conn.close()
+    assert init_db(path) == []
+    conn = _connect(path)
+    try:
+        assert conn.execute(
+            "SELECT is_assisted FROM exercise WHERE name_ko = '어시스티드 풀업'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+# ---- 마이그레이션 v11 → v12 (§19 세트 타겟 여러 개) -------------------------------
+
+
+def test_migrate_v11_to_v12_adds_extra_target_tables(tmp_path, env):
+    """v12는 테이블 두 개와 VIEW만 더한다 — 기존 세트는 타겟 1개 그대로, 볼륨·세트 수 불변."""
+    path = str(tmp_path / "v11.db")
+    init_db(path)
+    conn = _connect(path)
+    try:
+        for view in ("set_indirect", "set_target_volume", "set_target"):
+            conn.execute(f"DROP VIEW {view}")
+        conn.execute("DROP TABLE workout_set_extra_target")
+        conn.execute("DROP TABLE exercise_extra_target")
+        admin = conn.execute("SELECT id FROM user ORDER BY id LIMIT 1").fetchone()[0]
+        sid = conn.execute(
+            "INSERT INTO workout_session (date, user_id) VALUES ('2026-11-10', ?)", (admin,)
+        ).lastrowid
+        ex = conn.execute(
+            "SELECT id, default_target_id FROM exercise WHERE name_ko = '티바 로우'"
+        ).fetchone()
+        for i in (1, 2):
+            conn.execute(
+                "INSERT INTO workout_set (session_id, exercise_id, set_index, weight_kg, reps, target_id,"
+                " block_key) VALUES (?, ?, ?, 30, 10, ?, 'k1')",
+                (sid, ex["id"], i, ex["default_target_id"]),
+            )
+        conn.execute("PRAGMA user_version = 11")
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert init_db(path) == []
+    conn = _connect(path)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"workout_set_extra_target", "exercise_extra_target"} <= tables
+        rows = conn.execute(
+            "SELECT target_id, volume_kg FROM set_target_volume ORDER BY set_id"
+        ).fetchall()
+        assert [(r["target_id"], r["volume_kg"]) for r in rows] == [(ex["default_target_id"], 300)] * 2
+        assert conn.execute("SELECT SUM(volume_kg) FROM set_volume").fetchone()[0] == 600
     finally:
         conn.close()

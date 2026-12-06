@@ -249,13 +249,13 @@ def test_session_detail_grouping_order(auth_client):
     post_set(auth_client, date="2026-07-19", exercise_id=squat, weight_kg=80, reps=8)
     last = post_set(auth_client, date="2026-07-19", exercise_id=bench, weight_kg=62.5, reps=6).json()
 
+    # §17.2 카드는 입력 순서대로 — 다른 종목 뒤에 다시 한 벤치프레스는 새 카드
     detail = auth_client.get(f"/api/sessions/{last['session_id']}").json()
-    assert [g["exercise_id"] for g in detail["exercises"]] == [bench, squat]
-    bench_group = detail["exercises"][0]
-    assert bench_group["name_ko"] == "벤치프레스"
-    assert [s["set_index"] for s in bench_group["sets"]] == [1, 3]
-    assert [s["set_index"] for s in detail["exercises"][1]["sets"]] == [2]
-    assert detail["set_count"] == 3
+    assert [g["exercise_id"] for g in detail["exercises"]] == [bench, squat, bench]
+    assert detail["exercises"][0]["name_ko"] == "벤치프레스"
+    assert [[s["set_index"] for s in g["sets"]] for g in detail["exercises"]] == [[1], [2], [3]]
+    assert len({g["block_key"] for g in detail["exercises"]}) == 3
+    assert (detail["set_count"], detail["exercise_count"]) == (3, 2)
 
     assert auth_client.get("/api/sessions/99999").status_code == 404
 

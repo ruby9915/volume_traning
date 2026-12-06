@@ -49,7 +49,9 @@ WEEK_EXPR = (
 )
 # §10.2 부위 귀속 (단일 규칙): 세트 볼륨은 그 세트의 타겟에 100%. target_path가
 # 타겟 → 근육(level 2) → 부위(region) 경로를 준다. 별칭 sv 유지 — _filters·WEEK_EXPR 호환.
-TARGET_JOIN = "set_volume sv JOIN target_path tp ON tp.id = sv.target_id"
+# §19.2: 타겟이 여러 개인 세트는 set_target_volume이 타겟마다 한 행(볼륨은 똑같이 나눈 몫)으로
+# 펼친다. 그래서 볼륨은 SUM 그대로, 세트 수는 COUNT(DISTINCT sv.set_id)로 센다.
+TARGET_JOIN = "set_target_volume sv JOIN target_path tp ON tp.id = sv.target_id"
 
 # §11.1 고급 분석 데이터 준비도 게이트 — 훈련 주(웜업 아닌 세트가 있는 ISO 주)가 이 수 이상이어야 열린다.
 # 달력 경과가 아니라 실제 기록된 주. 4주 이동평균이 성립하는 최소 길이와 같다.
@@ -123,7 +125,8 @@ def _pr_events(
     하루×종목×머신×종류당 최고 1건. 머신 없는 세트는 머신 없는 세트끼리 한 범위다.
     반환의 bests는 종목별 **전체 최고 기록**(머신 무관, 그 값을 처음 달성한 날짜)이다.
     """
-    where = "sv.user_id = ? AND sv.is_warmup = 0 AND sv.weight_kg > 0"
+    # §18.2: 보조 머신 종목(is_assisted)은 입력 중량이 보조 중량이라 PR에서 뺀다
+    where = "sv.user_id = ? AND sv.is_warmup = 0 AND sv.weight_kg > 0 AND sv.is_assisted = 0"
     params: list = [user_id]
     if exercise_id is not None:
         where += " AND sv.exercise_id = ?"
@@ -280,7 +283,7 @@ def _muscle_sets_since(db: sqlite3.Connection, user_id: int, since: str) -> list
     rows = db.execute(
         f"""
         SELECT tp.muscle_code AS code, tp.muscle_name_ko AS name_ko, tp.region AS region,
-               COUNT(*) AS set_count
+               COUNT(DISTINCT sv.set_id) AS set_count
         FROM {TARGET_JOIN}
         WHERE sv.user_id = ? AND sv.is_warmup = 0 AND sv.date >= ?
         GROUP BY tp.muscle_code
@@ -452,7 +455,8 @@ def stats_muscles(
         r["code"]: r
         for r in db.execute(
             f"""
-            SELECT tp.muscle_code AS code, SUM(sv.volume_kg) AS vol, COUNT(*) AS sets
+            SELECT tp.muscle_code AS code, SUM(sv.volume_kg) AS vol,
+                   COUNT(DISTINCT sv.set_id) AS sets
             FROM {TARGET_JOIN} WHERE {where} GROUP BY tp.muscle_code
             """,
             params,
@@ -664,6 +668,10 @@ CSV_COLUMNS = [
     "target", "target_muscle", "target_region", "note",
     # §10.3 계열·태그, §15 그 세트를 수행한 머신
     "base_movement", "tags", "machine",
+    # §17.1 한팔 세트(1이면 volume_kg에 중량 배수가 곱해지지 않았다)
+    "is_one_arm",
+    # §19 추가 타겟 코드("|"로 구분, 없으면 빈 칸). target 열은 대표 타겟
+    "extra_targets",
 ]
 
 
@@ -676,9 +684,13 @@ def export_csv(
         SELECT sv.date AS date, e.name_ko AS name_ko, e.name_en AS name_en,
                ws.set_index AS set_index, ws.weight_kg AS weight_kg,
                ws.reps AS reps, ws.is_warmup AS is_warmup, ws.technique AS technique,
-               sv.volume_kg AS volume_kg, ws.note AS note,
+               sv.volume_kg AS volume_kg, ws.note AS note, ws.is_one_arm AS is_one_arm,
                e.base_movement AS base_movement, e.tags AS tags, m.name_ko AS machine,
-               tp.code AS target, tp.muscle_code AS target_muscle, tp.region AS target_region
+               tp.code AS target, tp.muscle_code AS target_muscle, tp.region AS target_region,
+               (SELECT GROUP_CONCAT(code, '|') FROM (
+                    SELECT mg.code AS code FROM workout_set_extra_target x
+                    JOIN muscle_group mg ON mg.id = x.target_id
+                    WHERE x.set_id = ws.id ORDER BY x.position)) AS extra_targets
         FROM set_volume sv
         JOIN workout_set ws ON ws.id = sv.set_id
         JOIN exercise e ON e.id = sv.exercise_id
@@ -701,6 +713,8 @@ def export_csv(
                 r["target"] or "", r["target_muscle"] or "", r["target_region"] or "",
                 r["note"] or "",
                 r["base_movement"] or "", r["tags"] or "", r["machine"] or "",
+                r["is_one_arm"],
+                r["extra_targets"] or "",
             ]
         )
     return Response(

@@ -63,6 +63,24 @@ def _clean_secondary(codes: list[str]) -> list[str]:
     return out
 
 
+# §19 세트·종목의 타겟은 대표 1개 + 추가 MAX_EXTRA_TARGETS개
+MAX_EXTRA_TARGETS = 2
+
+
+def _clean_extra_targets(codes: list[str]) -> list[str]:
+    out: list[str] = []
+    for c in codes:
+        if c not in out:
+            out.append(c)
+    if len(out) > MAX_EXTRA_TARGETS:
+        raise ValueError(f"추가 타겟은 {MAX_EXTRA_TARGETS}개 이하여야 합니다 (타겟은 모두 {MAX_EXTRA_TARGETS + 1}개까지)")
+    return out
+
+
+# 추가 타겟 코드 목록 (순서 유지·중복 제거). 대표 타겟과 같은 코드는 서버가 조용히 뺀다
+ExtraTargets = Annotated[list[TargetCode], AfterValidator(_clean_extra_targets)]
+
+
 def _clean_tags(tags: list[str]) -> list[str]:
     out: list[str] = []
     for t in tags:
@@ -226,10 +244,14 @@ class ExerciseCreate(StrictModel):
     base_movement: AttrValue | None = None
     tags: list[str] = []
     default_target: TargetCode
+    # §19 추가 기본 타겟 — 이 종목의 세트가 기본으로 함께 갖는 타겟 (대표 타겟 뒤, 최대 2개)
+    extra_default_targets: ExtraTargets = []
     # §11.2 보조(협응) 근육 — 간접 볼륨 후보. 기본 타겟과 같은 코드는 422
     secondary_targets: list[TargetCode] = []
     bodyweight_factor: float = Field(default=0, ge=0, le=1)
     load_multiplier: float = Field(default=1, gt=0)
+    # §18 보조 머신 종목 — 입력 중량을 체중에서 뺀다. 체중 계수가 0이면 422
+    is_assisted: bool = False
     note: str | None = None
     aliases: AliasesValue | None = None
 
@@ -250,9 +272,11 @@ class ExerciseUpdate(StrictModel):
     base_movement: AttrValue | None = None
     tags: list[str] | None = None
     default_target: TargetCode | None = None
+    extra_default_targets: ExtraTargets | None = None  # §19 — 빈 배열 = 전부 해제, null은 무시
     secondary_targets: list[TargetCode] | None = None  # 빈 배열 = 전부 해제
     bodyweight_factor: float | None = Field(default=None, ge=0, le=1)
     load_multiplier: float | None = Field(default=None, gt=0)
+    is_assisted: bool | None = None  # §18 — null은 무시
     note: str | None = None
     aliases: AliasesValue | None = None
     is_archived: bool | None = None
@@ -276,6 +300,8 @@ class ExerciseOut(BaseModel):
     tags: list[str]
     default_target: str
     default_target_ko: str
+    extra_default_targets: list[str] = []  # §19 추가 기본 타겟 (대표 타겟 뒤, 고른 순서)
+    extra_default_targets_ko: list[str] = []
     secondary_targets: list[str]  # §11.2 보조 근육 코드 (정렬: 타겟 sort_order)
     secondary_targets_ko: list[str]
     # §15.3 내가 이 종목에서 마지막으로 쓴 머신 — 기록 화면 머신 칩의 기본값. 종목의 속성이 아니라
@@ -284,6 +310,7 @@ class ExerciseOut(BaseModel):
     last_machine_name: str | None = None
     bodyweight_factor: float
     load_multiplier: float
+    is_assisted: bool = False  # §18 보조 머신 종목 — 입력 중량 = 보조 중량 (볼륨은 체중에서 뺀 값)
     is_builtin: bool
     is_archived: bool
     is_own: bool  # 내 커스텀 종목 (수정·삭제 가능). 내장은 관리자만
@@ -295,6 +322,7 @@ class LastRecordSet(BaseModel):
     weight_kg: float
     reps: int
     is_warmup: bool
+    is_one_arm: bool = False  # §17.1 — 기록 화면 한팔/양팔 칩의 기본값이 된다
 
 
 class LastRecordOut(BaseModel):
@@ -319,6 +347,8 @@ class FavoritesReplace(StrictModel):
 # §14 운동 방식 — 세트 단위 태그. 볼륨·PR 계산에는 영향 없음 (기록·표시·내보내기용)
 TECHNIQUES = ("drop", "superset", "compound", "giant", "rest_pause")
 Technique = Literal["drop", "superset", "compound", "giant", "rest_pause"]
+# §17.2 종목 카드 키 — 클라이언트가 카드를 만들 때 정하는 임의 문자열(UUID)
+BlockKey = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 
 
 class SetCreate(StrictModel):
@@ -332,11 +362,19 @@ class SetCreate(StrictModel):
     new_session: bool = False
     # §10.2 세트 타겟 — 미지정/null = 종목 기본 타겟 (유효 code만, 위반 422)
     target: TargetCode | None = None
+    # §19 추가 타겟(대표 타겟 뒤, 최대 2개). 미지정/null(옛 화면)이면 대표 타겟이 종목 기본일 때만
+    # 종목의 추가 기본 타겟을 따르고, 아니면 없음. 빈 배열 = 대표 타겟 하나만
+    extra_targets: ExtraTargets | None = None
     # §15.1 세트를 수행한 머신 — 미지정/null = 머신 없음 (없는 id는 422)
     machine_id: int | None = None
     # §3.7-B 세션 직접 귀속 — 지정 시 lazy 생성 생략, 세션 date와 body date
     # 불일치·세션 부재는 422
     session_id: int | None = None
+    # §17.1 한팔 세트 — 볼륨에 종목의 중량 배수를 곱하지 않는다. 배수가 1 이하인 종목이면 무시(false 저장)
+    is_one_arm: bool = False
+    # §17.2 이 세트가 들어갈 종목 카드. 미지정(옛 클라이언트·옛 대기 세트)이면 서버가 정한다:
+    # 세션의 마지막 세트가 같은 종목이면 그 카드, 아니면 새 카드
+    block_key: BlockKey | None = None
 
     @model_validator(mode="after")
     def session_target_consistent(self) -> "SetCreate":
@@ -349,12 +387,16 @@ class SetUpdate(StrictModel):
     weight_kg: Weight | None = None
     reps: Reps | None = None
     is_warmup: bool | None = None
-    # §10.2 — 명시적 null = 종목 기본 타겟으로 되돌리기
+    # §10.2 — 명시적 null = 종목 기본 타겟으로 되돌리기 (추가 기본 타겟까지, §19)
     target: TargetCode | None = None
+    # §19 추가 타겟 교체. target만 보내고 이 칸이 없으면(옛 화면) 추가 타겟은 비운다. null은 무시
+    extra_targets: ExtraTargets | None = None
     # §14 — 명시적 null = 일반 세트로 되돌리기
     technique: Technique | None = None
     # §15.1 — 명시적 null = 머신 없음으로
     machine_id: int | None = None
+    # §17.1 — 배수가 1 이하인 종목이면 무시(false 저장). 명시적 null은 무시
+    is_one_arm: bool | None = None
 
 
 class SetOut(BaseModel):
@@ -371,12 +413,16 @@ class SetOut(BaseModel):
     volume_kg: float
     is_weight_pr: bool = False
     is_e1rm_pr: bool = False
-    # §10.2 세트 타겟 (항상 존재)
+    # §10.2 세트 타겟 (항상 존재) — 타겟이 여러 개면 대표 타겟
     target: str
     target_ko: str
+    extra_targets: list[str] = []  # §19 추가 타겟 (고른 순서)
+    extra_targets_ko: list[str] = []
     technique: str | None = None  # §14
     machine_id: int | None = None  # §15.1 (null = 머신 없음)
     machine_name: str | None = None
+    is_one_arm: bool = False  # §17.1
+    block_key: str | None = None  # §17.2 (null = v9 코드가 넣은 세트)
 
 
 # ---------- Sessions ----------
@@ -407,15 +453,24 @@ class SessionSetOut(BaseModel):
     created_at: str
     target: str
     target_ko: str
+    extra_targets: list[str] = []  # §19 추가 타겟 (고른 순서)
+    extra_targets_ko: list[str] = []
     technique: str | None = None  # §14
     machine_id: int | None = None  # §15.1
     machine_name: str | None = None
+    is_one_arm: bool = False  # §17.1
 
 
 class SessionExerciseGroup(BaseModel):
+    """세션 상세의 종목 카드 하나 (§17.2). 같은 종목이 한 세션에 여러 카드로 나올 수 있다."""
+
+    block_key: str  # 카드 식별자 — 이 카드에 세트를 더할 때 POST /api/sets의 block_key로 보낸다
     exercise_id: int
     name_ko: str
     default_target: str
+    load_multiplier: float  # 1보다 크면 한팔/양팔을 고를 수 있는 종목 (§17.1)
+    is_assisted: bool = False  # §18 보조 머신 종목 — 세트의 weight_kg는 보조 중량
+    extra_default_targets: list[str] = []  # §19 종목의 추가 기본 타겟
     sets: list[SessionSetOut]
 
 

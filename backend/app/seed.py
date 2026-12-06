@@ -5,7 +5,7 @@
 
 import sqlite3
 
-from .seed_data.exercises import EXERCISES
+from .seed_data.exercises import ASSISTED_EXERCISES, EXERCISES
 from .seed_data.machines import MACHINES
 from .seed_data.secondary import SECONDARY
 from .seed_data.targets import TARGETS
@@ -66,9 +66,12 @@ def seed_exercises(conn: sqlite3.Connection) -> int:
         cur = conn.execute(
             "INSERT OR IGNORE INTO exercise"
             " (name_ko, name_en, bodyweight_factor, load_multiplier, is_builtin,"
-            "  base_movement, tags, aliases, default_target_id)"
-            " VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
-            (name_ko, name_en, bw, mult, base, tags_to_text(tags), aliases, target_id),
+            "  base_movement, tags, aliases, default_target_id, is_assisted)"
+            " VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+            (
+                name_ko, name_en, bw, mult, base, tags_to_text(tags), aliases, target_id,
+                1 if name_ko in ASSISTED_EXERCISES else 0,  # §18 보조 머신 종목
+            ),
         )
         if cur.rowcount:
             inserted += 1

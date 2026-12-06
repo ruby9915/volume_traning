@@ -32,6 +32,7 @@ import { exerciseMatchesQuery } from "../exercise-form/attributeUtils";
 import MachinePicker from "../machine/MachinePicker";
 import MachineRow from "../machine/MachineRow";
 import { pushRecent, readRecent } from "./recentExercises";
+import { targetList, targetsLabel } from "../target/targetList";
 
 const REGION_ORDER = Object.keys(REGION_NAMES_KO) as Region[];
 /** 종목 검색 결과 아래에 함께 보여 줄 머신 수 — 더 찾으려면 머신 검색 시트로 */
@@ -251,7 +252,7 @@ export default function ExercisePicker({ open, onClose, exercises, onSelect }: E
           {e.is_own ? (
             <span className="shrink-0 rounded-tag bg-accent-glow px-1.5 py-0.5 text-[10px] font-bold text-accent">내 종목</span>
           ) : null}
-          <span className="ml-auto shrink-0 text-xs text-muted">{meta ?? nameOf(e.default_target)}</span>
+          <span className="ml-auto shrink-0 text-xs text-muted">{meta ?? targetsLabel(nameOf, targetList(e.default_target, e.extra_default_targets))}</span>
         </span>
         <TagChips ex={e} />
       </button>

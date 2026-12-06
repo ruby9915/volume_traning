@@ -254,6 +254,7 @@ def rep_max(
         SELECT sv.date AS date, sv.session_id AS session_id, sv.weight_kg AS weight_kg, sv.reps AS reps
         FROM set_volume sv
         WHERE sv.user_id = ? AND sv.exercise_id = ? AND sv.is_warmup = 0 AND sv.weight_kg > 0
+          AND sv.is_assisted = 0
         ORDER BY sv.date, sv.session_id, sv.set_id
         """,
         (user.id, exercise_id),
@@ -420,7 +421,8 @@ def attribution(
         r["code"]: r
         for r in db.execute(
             f"""
-            SELECT tp.muscle_code AS code, COUNT(*) AS sets, SUM(sv.volume_kg) AS vol
+            SELECT tp.muscle_code AS code, COUNT(DISTINCT sv.set_id) AS sets,
+                   SUM(sv.volume_kg) AS vol
             FROM {TARGET_JOIN} WHERE {where} GROUP BY tp.muscle_code
             """,
             params,

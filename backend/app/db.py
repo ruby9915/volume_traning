@@ -6,15 +6,16 @@ from fastapi import Request
 
 from .config import get_settings
 from .seed import seed, tags_to_text
-from .seed_data.exercises import EXERCISES
+from .seed_data.exercises import ASSISTED_EXERCISES, EXERCISES
 from .seed_data.secondary import SECONDARY
 
 logger = logging.getLogger("app.db")
 
 # §6.1 추정 1RM(Epley) — set_volume 별칭 `sv` 기준 SQL 식. 웜업 제외·weight>0·1≤reps≤12
 # 밖이면 NULL. 세트 저장 응답의 PR 플래그(routers/sessions)와 stats 집계가 같은 식을 쓴다.
+# §18.2: 보조 머신 종목(is_assisted)은 입력 중량이 "덜어 주는 무게"라 중량 PR·추정 1RM에서 뺀다.
 E1RM_EXPR = (
-    "CASE WHEN sv.is_warmup = 0 AND sv.weight_kg > 0"
+    "CASE WHEN sv.is_warmup = 0 AND sv.weight_kg > 0 AND sv.is_assisted = 0"
     " AND sv.reps BETWEEN 1 AND 12"
     " THEN sv.weight_kg * (1 + sv.reps / 30.0) END"
 )
@@ -22,7 +23,15 @@ E1RM_EXPR = (
 # set_volume VIEW 단일 정의 (§3.2·§10). v2: user_id 패스스루 + 체중 조회가 세션 소유자 기준,
 # target_id 패스스루 (볼륨은 세트의 타겟에 100% 귀속 — 집계는 target_path와 JOIN).
 # v9 (§15): machine_id 패스스루 — PR은 (사용자, 종목, 머신) 범위로 센다. 볼륨 식은 그대로.
-SET_VOLUME_VIEW = """
+# v10 (§17.1): 한팔 세트(is_one_arm)는 중량 배수를 곱하지 않는다 — 배수가 1 이하인 종목에는 영향 없음.
+# v11 (§18.1): 보조 머신 종목(exercise.is_assisted)은 입력 중량이 보조 중량이다 —
+#   유효 중량 = 체중 계수 × 체중 − 보조 중량 (0 미만이면 0). is_assisted 패스스루(PR 제외용).
+_BODYWEIGHT_SQL = """COALESCE(
+          (SELECT bw.weight_kg FROM body_weight_log bw
+           WHERE bw.user_id = s.user_id AND bw.date <= s.date
+           ORDER BY bw.date DESC LIMIT 1), 0)"""
+
+SET_VOLUME_VIEW = f"""
 CREATE VIEW IF NOT EXISTS set_volume AS
 SELECT
     ws.id           AS set_id,
@@ -35,12 +44,14 @@ SELECT
     ws.reps         AS reps,
     ws.target_id    AS target_id,
     ws.machine_id   AS machine_id,
-    ( ws.weight_kg
-      + e.bodyweight_factor * COALESCE(
-          (SELECT bw.weight_kg FROM body_weight_log bw
-           WHERE bw.user_id = s.user_id AND bw.date <= s.date
-           ORDER BY bw.date DESC LIMIT 1), 0)
-    ) * e.load_multiplier * ws.reps AS volume_kg
+    ws.is_one_arm   AS is_one_arm,
+    e.is_assisted   AS is_assisted,
+    ( CASE WHEN e.is_assisted = 1
+        THEN MAX(e.bodyweight_factor * {_BODYWEIGHT_SQL} - ws.weight_kg, 0)
+        ELSE ws.weight_kg + e.bodyweight_factor * {_BODYWEIGHT_SQL}
+      END
+    ) * (CASE WHEN ws.is_one_arm = 1 AND e.load_multiplier > 1 THEN 1 ELSE e.load_multiplier END)
+      * ws.reps AS volume_kg
 FROM workout_set ws
 JOIN workout_session s ON s.id = ws.session_id
 JOIN exercise e        ON e.id = ws.exercise_id;
@@ -62,9 +73,44 @@ FROM muscle_group t
 LEFT JOIN muscle_group p ON p.id = t.parent_id;
 """
 
+# §19 세트 타겟 여러 개 — 대표 타겟은 workout_set.target_id, 추가 타겟은 workout_set_extra_target.
+# set_target: 세트의 타겟마다 한 행 (position 0 = 대표).
+SET_TARGET_VIEW = """
+CREATE VIEW IF NOT EXISTS set_target AS
+SELECT ws.id AS set_id, ws.target_id AS target_id, 0 AS position FROM workout_set ws
+UNION ALL
+SELECT x.set_id AS set_id, x.target_id AS target_id, x.position AS position
+FROM workout_set_extra_target x;
+"""
+
+# §19.2 부위 귀속용 — set_volume과 같은 열, 세트의 타겟마다 한 행. volume_kg는 타겟 수로 똑같이
+# 나눈 몫이라 타겟별 합계가 총볼륨과 일치한다. 세트 수는 COUNT(DISTINCT set_id)로 센다
+# (타겟 둘이 같은 근육이면 그 근육에 1세트). 총볼륨·PR·e1RM은 여전히 set_volume을 쓴다.
+SET_TARGET_VOLUME_VIEW = """
+CREATE VIEW IF NOT EXISTS set_target_volume AS
+SELECT
+    sv.set_id       AS set_id,
+    sv.session_id   AS session_id,
+    sv.user_id      AS user_id,
+    sv.date         AS date,
+    sv.exercise_id  AS exercise_id,
+    sv.is_warmup    AS is_warmup,
+    sv.weight_kg    AS weight_kg,
+    sv.reps         AS reps,
+    st.target_id    AS target_id,
+    sv.machine_id   AS machine_id,
+    sv.is_one_arm   AS is_one_arm,
+    sv.is_assisted  AS is_assisted,
+    sv.volume_kg / (1 + (SELECT COUNT(*) FROM workout_set_extra_target x
+                         WHERE x.set_id = sv.set_id)) AS volume_kg
+FROM set_volume sv
+JOIN set_target st ON st.set_id = sv.set_id;
+"""
+
 # §11.2 간접(협응근) 귀속 — 보조 데이터 전용. 세트 하나가 "간접 후보" 근육마다 한 행:
-#   후보 = 종목의 보조 근육(exercise_secondary_target) ∪ 종목 기본 타겟
-#   단, 세트 타겟과 같은 근육(level 2)이면 제외 → 한 세트가 같은 근육에 직접+간접으로 겹치지 않는다.
+#   후보 = 종목의 보조 근육(exercise_secondary_target) ∪ 종목 기본 타겟(대표 + 추가, §19)
+#   단, 세트 타겟(여러 개면 그 전부)과 같은 근육(level 2)이면 제외 → 한 세트가 같은 근육에
+#   직접+간접으로 겹치지 않는다.
 # 근육 단위로 DISTINCT — 세부 2개가 같은 근육이어도 한 번만. 가중치(0.5)는 조회 시 곱한다.
 # 총볼륨·PR·set_volume에는 절대 섞이지 않는다 (직접 귀속이 정본, §10.2).
 SET_INDIRECT_VIEW = """
@@ -82,15 +128,21 @@ SELECT DISTINCT
     ip.muscle_code  AS muscle_code,
     ip.region       AS region
 FROM set_volume sv
-JOIN target_path st ON st.id = sv.target_id
 JOIN (
     SELECT exercise_id, target_id FROM exercise_secondary_target
     UNION
     SELECT id AS exercise_id, default_target_id AS target_id FROM exercise
     WHERE default_target_id IS NOT NULL
+    UNION
+    SELECT exercise_id, target_id FROM exercise_extra_target
 ) cand ON cand.exercise_id = sv.exercise_id
 JOIN target_path ip ON ip.id = cand.target_id
-WHERE ip.muscle_code != st.muscle_code;
+WHERE sv.target_id IS NOT NULL
+  AND ip.muscle_code NOT IN (
+    SELECT stp.muscle_code FROM set_target st
+    JOIN target_path stp ON stp.id = st.target_id
+    WHERE st.set_id = sv.set_id
+  );
 """
 
 DDL = """
@@ -161,7 +213,9 @@ CREATE TABLE IF NOT EXISTS exercise (
     user_id           INTEGER REFERENCES user(id),
     -- v9(§15)부터 쓰지 않는다 — 머신은 세트(workout_set.machine_id)에 붙는다. 컬럼은 v8 코드로
     -- 되돌릴 때 같은 DB를 그대로 열 수 있게 남겨 둔다 (읽지도 쓰지도 않음).
-    machine_id        INTEGER REFERENCES machine(id)
+    machine_id        INTEGER REFERENCES machine(id),
+    -- §18 보조 머신 종목(어시스티드 딥스·풀업): 입력 중량 = 보조 중량 → 볼륨은 체중에서 뺀 값으로 센다
+    is_assisted       INTEGER NOT NULL DEFAULT 0 CHECK (is_assisted IN (0,1))
 );
 
 CREATE TABLE IF NOT EXISTS favorite (
@@ -183,6 +237,14 @@ CREATE TABLE IF NOT EXISTS user_machine (
 CREATE TABLE IF NOT EXISTS exercise_secondary_target (
     exercise_id INTEGER NOT NULL REFERENCES exercise(id) ON DELETE CASCADE,
     target_id   INTEGER NOT NULL REFERENCES muscle_group(id),
+    PRIMARY KEY (exercise_id, target_id)
+);
+
+-- §19 종목의 추가 기본 타겟 — 대표는 exercise.default_target_id, 여기는 그 밖(position 1, 2)
+CREATE TABLE IF NOT EXISTS exercise_extra_target (
+    exercise_id INTEGER NOT NULL REFERENCES exercise(id) ON DELETE CASCADE,
+    target_id   INTEGER NOT NULL REFERENCES muscle_group(id),
+    position    INTEGER NOT NULL,
     PRIMARY KEY (exercise_id, target_id)
 );
 
@@ -212,7 +274,21 @@ CREATE TABLE IF NOT EXISTS workout_set (
     -- §14 운동 방식 (드롭·슈퍼세트·컴파운드·자이언트·레스트포즈). NULL = 일반 세트. 볼륨 계산 무관.
     technique   TEXT CHECK (technique IS NULL OR technique IN ('drop', 'superset', 'compound', 'giant', 'rest_pause')),
     -- §15 세트를 수행한 머신. NULL = 머신 없음(프리웨이트·미기록). PR·지난 기록의 범위가 된다.
-    machine_id  INTEGER REFERENCES machine(id)
+    machine_id  INTEGER REFERENCES machine(id),
+    -- §17.1 한팔 세트: 1이면 볼륨에 종목의 중량 배수(load_multiplier)를 곱하지 않는다
+    -- (덤벨 한 개로 한쪽만 한 세트). 배수가 1 이하인 종목에서는 앱이 항상 0으로 저장한다.
+    is_one_arm  INTEGER NOT NULL DEFAULT 0 CHECK (is_one_arm IN (0,1)),
+    -- §17.2 종목 카드: 한 세션에서 block_key가 같은 세트가 한 카드. 같은 종목을 다른 종목 뒤에
+    -- 다시 하면 새 키(새 카드). 앱이 항상 채운다 — NULL은 v9 코드가 넣은 행에서만.
+    block_key   TEXT
+);
+
+-- §19 세트의 추가 타겟 — 대표는 workout_set.target_id, 여기는 그 밖(position 1, 2)
+CREATE TABLE IF NOT EXISTS workout_set_extra_target (
+    set_id    INTEGER NOT NULL REFERENCES workout_set(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES muscle_group(id),
+    position  INTEGER NOT NULL,
+    PRIMARY KEY (set_id, target_id)
 );
 CREATE INDEX IF NOT EXISTS idx_set_session  ON workout_set(session_id);
 CREATE INDEX IF NOT EXISTS idx_set_exercise ON workout_set(exercise_id);
@@ -226,7 +302,7 @@ CREATE TABLE IF NOT EXISTS body_weight_log (
 );
 """
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 12
 
 # v1 → v2 (§3.6): 당시 추가된 속성 6컬럼. v4에서 4개는 tags로 흡수·삭제된다.
 _V2_ATTR_COLUMNS = ("base_movement", "equipment", "support", "grip", "angle", "aliases")
@@ -281,6 +357,13 @@ def _migrate_structure(conn: sqlite3.Connection) -> int:
     v7→v8 (§14 운동 방식): workout_set.technique ALTER. 데이터 단계 없음.
     v8→v9 (§15 세트의 머신): workout_set.machine_id ALTER. 데이터 단계(_apply_v9_data)가 종목에
       연결돼 있던 머신을 그 종목의 세트로 옮긴다. exercise.machine_id는 지우지 않는다(v8 코드 호환).
+    v9→v10 (§17 한팔 세트·종목 카드): workout_set.is_one_arm(기본 0)·block_key ALTER. 데이터 단계
+      (_apply_v10_data)가 기존 세트를 입력 순서대로 카드에 나눠 담는다. 볼륨은 그대로(전부 양팔).
+    v10→v11 (§18 보조 머신 종목): exercise.is_assisted(기본 0) ALTER. 데이터 단계(_apply_v11_data)가
+      내장 어시스티드 딥스·풀업을 보조 머신 종목으로 바꾼다(체중 계수 0.5 근사 → 1.0, 별칭 추가).
+      그 종목들의 기존 세트 볼륨이 (보조 중량 + 0.5×체중) → (체중 − 보조 중량)으로 달라진다.
+    v11→v12 (§19 세트 타겟 여러 개): workout_set_extra_target·exercise_extra_target 테이블(DDL) +
+      set_target·set_target_volume VIEW. 구조 변경·데이터 단계 없음 — 기존 세트는 타겟 1개 그대로.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version >= SCHEMA_VERSION:
@@ -300,9 +383,8 @@ def _migrate_structure(conn: sqlite3.Connection) -> int:
 
     # ---- v4 ----
     # 구버전 VIEW는 삭제된 컬럼을 참조하므로 구조 변경 전에 내린다 (_ensure_views가 재생성)
-    conn.execute("DROP VIEW IF EXISTS set_volume")
-    conn.execute("DROP VIEW IF EXISTS target_path")
-    conn.execute("DROP VIEW IF EXISTS set_indirect")
+    for view in ("set_indirect", "set_target_volume", "set_target", "set_volume", "target_path"):
+        conn.execute(f"DROP VIEW IF EXISTS {view}")
 
     mg = _columns(conn, "muscle_group")
     if "level" not in mg:
@@ -374,6 +456,23 @@ def _migrate_structure(conn: sqlite3.Connection) -> int:
     if "machine_id" not in _columns(conn, "workout_set"):
         conn.execute("ALTER TABLE workout_set ADD COLUMN machine_id INTEGER REFERENCES machine(id)")
 
+    # v9→v10 (§17): 한팔 세트, 종목 카드
+    ws = _columns(conn, "workout_set")
+    if "is_one_arm" not in ws:
+        conn.execute(
+            "ALTER TABLE workout_set ADD COLUMN is_one_arm INTEGER NOT NULL DEFAULT 0"
+            " CHECK (is_one_arm IN (0,1))"
+        )
+    if "block_key" not in ws:
+        conn.execute("ALTER TABLE workout_set ADD COLUMN block_key TEXT")
+
+    # v10→v11 (§18): 보조 머신 종목
+    if "is_assisted" not in _columns(conn, "exercise"):
+        conn.execute(
+            "ALTER TABLE exercise ADD COLUMN is_assisted INTEGER NOT NULL DEFAULT 0"
+            " CHECK (is_assisted IN (0,1))"
+        )
+
     if "user_id" not in _columns(conn, "body_weight_log"):
         # UNIQUE(date) → UNIQUE(user_id, date): 제약 변경은 테이블 재구축이 정석
         conn.execute(
@@ -397,11 +496,12 @@ def _migrate_structure(conn: sqlite3.Connection) -> int:
 
 
 def _ensure_views(conn: sqlite3.Connection) -> None:
-    conn.execute("DROP VIEW IF EXISTS set_volume")
-    conn.execute("DROP VIEW IF EXISTS target_path")
-    conn.execute("DROP VIEW IF EXISTS set_indirect")
+    for view in ("set_indirect", "set_target_volume", "set_target", "set_volume", "target_path"):
+        conn.execute(f"DROP VIEW IF EXISTS {view}")
     conn.execute(SET_VOLUME_VIEW)
     conn.execute(TARGET_PATH_VIEW)
+    conn.execute(SET_TARGET_VIEW)
+    conn.execute(SET_TARGET_VOLUME_VIEW)
     conn.execute(SET_INDIRECT_VIEW)
     # v4 컬럼(user_id)에 걸리는 인덱스는 마이그레이션 뒤에만 만들 수 있다 (DDL 단계엔 컬럼이 없을 수 있음)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_session_user ON workout_session(user_id, date)")
@@ -642,6 +742,68 @@ def _apply_v9_data(conn: sqlite3.Connection) -> list[str]:
     return log
 
 
+def _apply_v10_data(conn: sqlite3.Connection) -> list[str]:
+    """v10 데이터 단계 (§17.2, 한 번): 카드가 없는 세트를 세션 안 입력 순서(set_index)대로 훑어,
+    종목이 바뀔 때마다 새 카드에 담는다.
+
+    v9까지는 한 세션의 같은 종목이 언제 했든 카드 하나로 보였다. 입력 순서는 그대로 남아 있으므로
+    "암풀다운 → 풀업 → 암풀다운"은 카드 셋으로 나뉜다. 세트의 값·볼륨은 건드리지 않는다.
+    되돌리는 법(세션·종목당 카드 하나): SETTING §17.4.
+    """
+    rows = conn.execute(
+        "SELECT id, session_id, exercise_id FROM workout_set WHERE block_key IS NULL"
+        " ORDER BY session_id, set_index, id"
+    ).fetchall()
+    updates: list[tuple[str, int]] = []
+    prev: tuple[int, int] | None = None
+    card_no = 0
+    for r in rows:
+        if prev is None or prev[0] != r["session_id"]:
+            card_no = 1
+        elif prev[1] != r["exercise_id"]:
+            card_no += 1
+        prev = (r["session_id"], r["exercise_id"])
+        updates.append((f"m{r['session_id']}-{card_no}", r["id"]))
+    conn.executemany("UPDATE workout_set SET block_key = ? WHERE id = ?", updates)
+    return [f"set cards assigned: {len(updates)} sets"] if updates else []
+
+
+def _merge_aliases(current: str | None, extra: str | None) -> str | None:
+    """쉼표 구분 별칭 합치기 — 이미 있는 것은 그대로 두고 없는 것만 뒤에 붙인다."""
+    parts = [a.strip() for a in (current or "").split(",") if a.strip()]
+    for a in (extra or "").split(","):
+        a = a.strip()
+        if a and a not in parts:
+            parts.append(a)
+    return ",".join(parts) if parts else None
+
+
+def _apply_v11_data(conn: sqlite3.Connection) -> list[str]:
+    """v11 데이터 단계 (§18.4, 한 번): 내장 보조 머신 종목(시드의 ASSISTED_EXERCISES)을 표시한다.
+
+    v10까지는 보조 중량을 뺄 방법이 없어 체중 계수 0.5로 어림했다((보조 중량 + 0.5×체중) × 횟수).
+    is_assisted = 1과 함께 체중 계수를 시드 값(1.0)으로 맞추고, 검색 별칭("서포트 딥스" 등)을 더한다.
+    세트는 건드리지 않는다 — 볼륨은 VIEW가 다시 계산한다. 이미 표시된 종목은 건너뛴다(관리자가
+    앱에서 고친 값 보존). 되돌리는 법: SETTING §18.4.
+    """
+    seed_by_name = {e[0]: e for e in EXERCISES}
+    changed: list[str] = []
+    for name in sorted(ASSISTED_EXERCISES):
+        row = conn.execute(
+            "SELECT id, aliases FROM exercise WHERE name_ko = ? AND is_builtin = 1 AND is_assisted = 0",
+            (name,),
+        ).fetchone()
+        if row is None:
+            continue
+        seed_row = seed_by_name[name]
+        conn.execute(
+            "UPDATE exercise SET is_assisted = 1, bodyweight_factor = ?, aliases = ? WHERE id = ?",
+            (seed_row[5], _merge_aliases(row["aliases"], seed_row[7]), row["id"]),
+        )
+        changed.append(name)
+    return [f"assisted exercises marked: {', '.join(changed)}"] if changed else []
+
+
 def init_db(db_path: str | None = None) -> list[str]:
     """스키마 생성·마이그레이션·시드. 반환: 마이그레이션 로그 (테스트·기동 로그용)."""
     conn = _connect(db_path or get_settings().DB_PATH)
@@ -660,6 +822,10 @@ def init_db(db_path: str | None = None) -> list[str]:
             log += _apply_v6_data(conn)
         if from_version < 9:
             log += _apply_v9_data(conn)
+        if from_version < 10:
+            log += _apply_v10_data(conn)
+        if from_version < 11:
+            log += _apply_v11_data(conn)
         if from_version < SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()

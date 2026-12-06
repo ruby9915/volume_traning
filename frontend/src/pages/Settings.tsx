@@ -138,7 +138,7 @@ function TargetBackfillSection() {
   const setMode = useAppStore((s) => s.setTargetBackfill);
   return (
     <Card>
-      <SectionTitle>타겟·머신 변경 시 기존 세트</SectionTitle>
+      <SectionTitle>타겟·머신·한팔 변경 시 기존 세트</SectionTitle>
       <div className="grid grid-cols-3 gap-2">
         {TARGET_BACKFILL_OPTIONS.map((m) => (
           <ChoiceButton key={m} active={mode === m} onClick={() => setMode(m)}>
@@ -147,7 +147,7 @@ function TargetBackfillSection() {
         ))}
       </div>
       <p className="mt-2 text-xs text-muted">
-        기록 화면에서 종목 카드의 타겟 부위나 머신을 바꿀 때, 이미 저장된 같은 종목 세트에도 적용할지
+        기록 화면에서 종목 카드의 타겟 부위·머신·양팔/한팔을 바꿀 때, 그 카드에 이미 저장된 세트에도 적용할지
         처리 방식입니다.
       </p>
     </Card>

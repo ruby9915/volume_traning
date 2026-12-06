@@ -374,12 +374,15 @@ export function getOutbox(): OutboxItem[] {
 // §10.2 소급 적용 — 아직 전송 대기(outbox) 중인 세트는 id가 없어 PATCH 불가.
 // 큐 항목의 target을 직접 갱신해 flush 시 새 타겟으로 전송되게 한다.
 // (한계: 바로 이 순간 POST가 진행 중인 항목은 이전 타겟으로 저장될 수 있다 — 좁은 경쟁 창)
-export function updateOutboxTarget(clientIds: string[], target: TargetCode | null): void {
+// §19: codes는 타겟 묶음(대표가 맨 앞).
+export function updateOutboxTarget(clientIds: string[], codes: TargetCode[]): void {
   const idSet = new Set(clientIds);
   const items = readOutbox();
   if (!items.some((i) => idSet.has(i.client_id))) return;
   writeOutbox(
-    items.map((i) => (idSet.has(i.client_id) ? { ...i, target: target ?? undefined } : i)),
+    items.map((i) =>
+      idSet.has(i.client_id) ? { ...i, target: codes[0], extra_targets: codes.slice(1) } : i,
+    ),
   );
 }
 
@@ -397,6 +400,14 @@ export function updateOutboxMachine(clientIds: string[], machine: MachineRef | n
   );
 }
 
+// §17.1 한팔/양팔 소급 적용 — 같은 이유로 큐 항목을 직접 갱신한다
+export function updateOutboxOneArm(clientIds: string[], isOneArm: boolean): void {
+  const idSet = new Set(clientIds);
+  const items = readOutbox();
+  if (!items.some((i) => idSet.has(i.client_id))) return;
+  writeOutbox(items.map((i) => (idSet.has(i.client_id) ? { ...i, is_one_arm: isOneArm } : i)));
+}
+
 // 전송 대기 세트 구독 (회색+스피너 표기용). 구독 즉시 현재 상태로 1회 호출.
 export function subscribeOutbox(listener: OutboxListener): () => void {
   outboxListeners.add(listener);
@@ -412,6 +423,11 @@ function genClientId(): string {
   return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
 }
 
+// §17.2 새 종목 카드의 키 — 카드를 만드는 쪽(기록 화면·세션 상세)이 정해 세트마다 실어 보낸다
+export function newBlockKey(): string {
+  return genClientId();
+}
+
 function postSet(item: OutboxItem): Promise<WorkoutSet> {
   const payload: SetCreateRequest = {
     client_id: item.client_id,
@@ -424,10 +440,14 @@ function postSet(item: OutboxItem): Promise<WorkoutSet> {
     note: item.note,
     // undefined면 JSON.stringify가 필드 자체를 생략 → 서버가 종목 기본 타겟 (v1 큐 항목 호환)
     target: item.target,
+    extra_targets: item.extra_targets, // §19 — undefined면 생략 (서버가 종목 기본 묶음을 따른다)
     technique: item.technique ?? null,
     // undefined(옛 큐 항목)면 필드 생략 → 서버가 머신 없음으로 저장
     machine_id: item.machine_id,
     session_id: item.session_id,
+    // undefined(옛 큐 항목)면 필드 생략 → 서버가 양팔로 저장하고 카드를 정한다
+    is_one_arm: item.is_one_arm,
+    block_key: item.block_key,
   };
   return api("/api/sets", { method: "POST", body: JSON.stringify(payload) });
 }
@@ -516,10 +536,13 @@ export async function saveSet(input: SaveSetInput): Promise<WorkoutSet | null> {
     new_session: input.new_session ?? false,
     note: input.note,
     target: input.target,
+    extra_targets: input.extra_targets,
     technique: input.technique ?? null,
     machine_id: input.machine?.id ?? null,
     machine_name: input.machine?.name_ko ?? null,
     session_id: input.session_id,
+    is_one_arm: input.is_one_arm ?? false,
+    block_key: input.block_key,
     queued_at: new Date().toISOString(),
   };
   writeOutbox([...readOutbox(), item]);

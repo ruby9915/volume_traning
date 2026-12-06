@@ -167,8 +167,8 @@ def test_last_record_scoped_to_user(auth_client, user_client, db):
     body = auth_client.get(f"/api/exercises/{squat}/last-record").json()
     assert body["session_id"] == s2 and body["session_date"] == "2026-07-15"
     assert body["sets"] == [
-        {"weight_kg": 82.5, "reps": 8, "is_warmup": False},
-        {"weight_kg": 82.5, "reps": 6, "is_warmup": False},
+        {"weight_kg": 82.5, "reps": 8, "is_warmup": False, "is_one_arm": False},
+        {"weight_kg": 82.5, "reps": 6, "is_warmup": False, "is_one_arm": False},
     ]
     # bob에게는 관리자의 기록이 보이지 않는다
     assert user_client.get(f"/api/exercises/{squat}/last-record").status_code == 404

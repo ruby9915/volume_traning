@@ -96,14 +96,14 @@ function SessionDetailView({ userId, session }: { userId: number; session: Sessi
   return (
     <div className="mb-3 flex flex-col gap-2 rounded-sub bg-well p-3">
       {q.data.exercises.map((g) => (
-        <div key={g.exercise_id}>
+        <div key={g.block_key}>
           <div className="flex items-baseline justify-between">
             <span className="font-semibold">{g.name_ko}</span>
             <span className="font-numeric text-xs text-muted">{g.sets.length}세트</span>
           </div>
           <p className="mt-0.5 font-numeric text-sm text-muted">
             {g.sets
-              .map((s) => `${s.is_warmup ? "W " : ""}${s.technique ? `[${TECHNIQUE_NAMES_KO[s.technique]}] ` : ""}${s.weight_kg}×${s.reps}${s.target !== g.default_target ? `(${nameOf(s.target)})` : ""}${s.machine_name ? ` @${s.machine_name}` : ""}`)
+              .map((s) => `${s.is_warmup ? "W " : ""}${s.technique ? `[${TECHNIQUE_NAMES_KO[s.technique]}] ` : ""}${s.is_one_arm ? "[한팔] " : ""}${s.weight_kg}×${s.reps}${s.target !== g.default_target ? `(${nameOf(s.target)})` : ""}${s.machine_name ? ` @${s.machine_name}` : ""}`)
               .join(" · ")}
           </p>
         </div>

@@ -26,6 +26,61 @@ def target_id_or_422(db: sqlite3.Connection, code: str) -> int:
     return row["id"]
 
 
+def extra_target_ids_or_422(
+    db: sqlite3.Connection, codes: list[str], primary_id: int | None
+) -> list[int]:
+    """§19 추가 타겟 코드 → id (순서 유지). 대표 타겟과 같은 것·중복은 조용히 뺀다."""
+    ids: list[int] = []
+    for code in codes:
+        tid = target_id_or_422(db, code)
+        if tid != primary_id and tid not in ids:
+            ids.append(tid)
+    return ids
+
+
+def extra_targets_of(
+    db: sqlite3.Connection, table: str, owner_col: str, owner_ids: list[int]
+) -> dict[int, list[sqlite3.Row]]:
+    """§19 추가 타겟 행(target_id, code, name_ko)을 주인 id별로 — position 순.
+    table/owner_col은 코드 상수만 받는다: (workout_set_extra_target, set_id) ·
+    (exercise_extra_target, exercise_id)."""
+    assert (table, owner_col) in {
+        ("workout_set_extra_target", "set_id"),
+        ("exercise_extra_target", "exercise_id"),
+    }
+    out: dict[int, list[sqlite3.Row]] = {}
+    ids = list(dict.fromkeys(owner_ids))
+    for start in range(0, len(ids), 500):  # SQLite 변수 개수 한도 안에서 끊어 조회
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" * len(chunk))
+        for r in db.execute(
+            f"""
+            SELECT x.{owner_col} AS owner_id, x.target_id, mg.code, mg.name_ko
+            FROM {table} x JOIN muscle_group mg ON mg.id = x.target_id
+            WHERE x.{owner_col} IN ({marks}) ORDER BY x.{owner_col}, x.position
+            """,
+            chunk,
+        ).fetchall():
+            out.setdefault(r["owner_id"], []).append(r)
+    return out
+
+
+def replace_extra_targets(
+    db: sqlite3.Connection, table: str, owner_col: str, owner_id: int, target_ids: list[int]
+) -> None:
+    """§19 추가 타겟 목록 교체 (position 1부터)."""
+    assert (table, owner_col) in {
+        ("workout_set_extra_target", "set_id"),
+        ("exercise_extra_target", "exercise_id"),
+    }
+    db.execute(f"DELETE FROM {table} WHERE {owner_col} = ?", (owner_id,))
+    for pos, tid in enumerate(target_ids, start=1):
+        db.execute(
+            f"INSERT INTO {table} ({owner_col}, target_id, position) VALUES (?, ?, ?)",
+            (owner_id, tid, pos),
+        )
+
+
 @router.get("/targets", response_model=list[TargetOut])
 def list_targets(db: sqlite3.Connection = Depends(get_db)) -> list[TargetOut]:
     rows = db.execute(

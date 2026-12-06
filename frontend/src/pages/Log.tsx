@@ -9,10 +9,12 @@ import {
   fetchSession,
   fetchSessions,
   getOutbox,
+  newBlockKey,
   saveBodyweight,
   saveSet,
   subscribeOutbox,
   updateOutboxMachine,
+  updateOutboxOneArm,
   updateOutboxTarget,
   updateSet,
 } from "../api/client";
@@ -33,6 +35,7 @@ import { useResolvedTheme } from "../theme";
 import { WEEKDAYS_KO, formatShortDate, parseDateStr, todayStr } from "../utils/date";
 import { fmtClock, fmtInt, fmtWeight } from "../utils/format";
 import { validateSetInput } from "../utils/setInput";
+import ArmChip, { OneArmBadge, canChooseArm } from "../components/ArmChip";
 import Button from "../components/Button";
 import Card from "../components/Card";
 import DashedAddButton from "../components/DashedAddButton";
@@ -41,7 +44,7 @@ import Modal from "../components/Modal";
 import Spinner from "../components/Spinner";
 import Stepper from "../components/Stepper";
 import BackfillModal from "../components/backfill/BackfillModal";
-import { useBackfill } from "../components/backfill/useBackfill";
+import { backfillPatch, useBackfill } from "../components/backfill/useBackfill";
 import ExercisePicker from "../components/exercise-picker/ExercisePicker";
 import { pushRecent } from "../components/exercise-picker/recentExercises";
 import MachineChipButton from "../components/machine/MachineChipButton";
@@ -50,6 +53,7 @@ import { machineBadgeLabel, machineRefOf, sameMachine } from "../components/mach
 import TargetChipButton from "../components/target/TargetChipButton";
 import TechniqueChip, { TechniqueBadge } from "../components/TechniqueChip";
 import TargetSheet from "../components/target/TargetSheet";
+import { sameTargets, targetFields, targetList, targetsLabel } from "../components/target/targetList";
 
 function parseTs(s: string): number {
   const iso = s.includes("T") ? s : s.replace(" ", "T") + "Z";
@@ -99,19 +103,24 @@ interface LSet {
   is_warmup: boolean;
   volume_kg: number | null;
   target: TargetCode; // §10.2 세트 타겟 (전송 대기 세트는 카드 타겟 또는 종목 기본)
+  extra_targets: TargetCode[]; // §19 추가 타겟
   technique: Technique | null; // §14 운동 방식
   machine_id: number | null; // §15.1 세트를 수행한 머신 (null = 머신 없음)
   machine_name: string | null;
+  is_one_arm: boolean; // §17.1 한팔 세트
   created_ms: number;
   pending: boolean;
   prW: boolean;
   prE: boolean;
 }
 
+// 종목 카드 하나 (§17.2) — 같은 종목이 한 세션에 여러 카드로 있을 수 있어 key로 구분한다
 interface LGroup {
+  key: string;
   exercise_id: number;
   name_ko: string;
   default_target: TargetCode;
+  default_extra: TargetCode[]; // §19 종목의 추가 기본 타겟
   sets: LSet[];
 }
 
@@ -134,7 +143,10 @@ function WarmupToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
 function SetEditor({
   set: s,
   defaultTarget,
+  defaultExtra,
   region,
+  canOneArm,
+  assisted,
   weightStep,
   onSaved,
   onDeleted,
@@ -142,8 +154,14 @@ function SetEditor({
 }: {
   set: LSet;
   defaultTarget: TargetCode;
+  /** 종목의 추가 기본 타겟 (§19) */
+  defaultExtra: TargetCode[];
   /** 종목의 부위 — 머신 시트에서 같은 부위 머신을 앞에 둔다 */
   region: Region | null;
+  /** 중량 배수가 1보다 큰 종목 — 양팔/한팔 선택을 보여 준다 (§17.1) */
+  canOneArm: boolean;
+  /** §18 보조 머신 종목 — 중량 칸이 보조 중량이다 */
+  assisted: boolean;
   weightStep: number;
   onSaved: (updated: WorkoutSet) => void;
   onDeleted: () => void;
@@ -153,7 +171,9 @@ function SetEditor({
   const [r, setR] = useState(s.reps);
   const [warm, setWarm] = useState(s.is_warmup);
   const [technique, setTechnique] = useState<Technique | null>(s.technique);
-  const [target, setTarget] = useState<TargetCode>(s.target);
+  const [oneArm, setOneArm] = useState(s.is_one_arm);
+  // §19 이 세트의 타겟 묶음 (대표가 맨 앞)
+  const [targets, setTargets] = useState<TargetCode[]>(() => targetList(s.target, s.extra_targets));
   const [machine, setMachine] = useState<MachineRef | null>(machineRefOf(s.machine_id, s.machine_name));
   const [sheetOpen, setSheetOpen] = useState(false);
   const [machineOpen, setMachineOpen] = useState(false);
@@ -174,9 +194,10 @@ function SetEditor({
           weight_kg: w,
           reps: r,
           is_warmup: warm,
-          target,
+          ...targetFields(targets),
           technique,
           machine_id: machine?.id ?? null,
+          ...(canOneArm ? { is_one_arm: oneArm } : {}),
         }),
       );
     } catch (e) {
@@ -203,7 +224,14 @@ function SetEditor({
       {/* 모바일 가로 넘침 방지 — ± 버튼(44px 고정)×4가 한 행에 안 들어가므로 스테퍼는
           세로 스택, 웜업 토글·타겟 칩은 별도 행 배치 */}
       <div className="flex flex-col gap-2">
-        <Stepper label="중량(kg)" value={w} step={weightStep} onChange={setW} min={0} max={500} />
+        <Stepper
+          label={assisted ? "보조 중량(kg)" : "중량(kg)"}
+          value={w}
+          step={weightStep}
+          onChange={setW}
+          min={0}
+          max={500}
+        />
         <Stepper
           label="횟수"
           value={r}
@@ -217,8 +245,15 @@ function SetEditor({
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
         <WarmupToggle on={warm} onToggle={() => setWarm(!warm)} />
         <TechniqueChip value={technique} onChange={setTechnique} />
+        {canOneArm ? <ArmChip oneArm={oneArm} onChange={setOneArm} /> : null}
         {/* §10.2 개별 세트 타겟 변경 */}
-        <TargetChipButton value={target} defaultCode={defaultTarget} onClick={() => setSheetOpen(true)} />
+        <TargetChipButton
+          value={targets[0]}
+          extra={targets.slice(1)}
+          defaultCode={defaultTarget}
+          defaultExtra={defaultExtra}
+          onClick={() => setSheetOpen(true)}
+        />
         {/* §15.1 개별 세트 머신 변경 */}
         <MachineChipButton value={machine} onClick={() => setMachineOpen(true)} />
       </div>
@@ -236,11 +271,11 @@ function SetEditor({
       </div>
       <TargetSheet
         open={sheetOpen}
-        value={target}
-        defaultCode={defaultTarget}
+        values={targets}
+        defaultCodes={targetList(defaultTarget, defaultExtra)}
         onClose={() => setSheetOpen(false)}
-        onSelect={(code) => {
-          setTarget(code);
+        onConfirm={(codes) => {
+          setTargets(codes);
           setSheetOpen(false);
         }}
       />
@@ -330,6 +365,7 @@ export default function Log() {
   const queryClient = useQueryClient();
   const {
     activeExerciseId,
+    activeBlockKey,
     stepper,
     restStartedAt,
     weightStep,
@@ -366,6 +402,8 @@ export default function Log() {
   const awaitLastRecordRef = useRef<number | null>(null);
   // 이 카드를 연 뒤 스테퍼를 직접 만졌는가 — 만졌으면 머신을 바꿔도 값을 덮어쓰지 않는다 (§15.3)
   const stepperTouchedRef = useRef(false);
+  // 이 카드를 연 뒤 양팔/한팔을 직접 골랐는가 — 골랐으면 늦게 도착한 지난 기록이 덮어쓰지 않는다 (§17.1)
+  const armTouchedRef = useRef(false);
   const bwPromptedRef = useRef(false);
   const prevOutboxLen = useRef(0);
 
@@ -439,34 +477,62 @@ export default function Log() {
   const latestBw = bwQuery.data?.[0]?.weight_kg ?? 0;
 
   const estVolume = useCallback(
-    (exId: number, w: number, reps: number) => {
+    (exId: number, w: number, reps: number, oneArm: boolean) => {
       const ex = exMap.get(exId);
-      return (w + (ex?.bodyweight_factor ?? 0) * latestBw) * (ex?.load_multiplier ?? 1) * reps;
+      const multiplier = ex?.load_multiplier ?? 1;
+      const bodyweight = (ex?.bodyweight_factor ?? 0) * latestBw;
+      // §18.1 보조 머신 종목은 체중에서 보조 중량을 뺀다 (0 미만이면 0)
+      const load = ex?.is_assisted ? Math.max(bodyweight - w, 0) : w + bodyweight;
+      // §17.1 한팔 세트는 중량 배수를 곱하지 않는다 (서버 set_volume VIEW와 같은 식)
+      return load * (oneArm && multiplier > 1 ? 1 : multiplier) * reps;
     },
     [exMap, latestBw],
   );
 
   const activeExercise = activeExerciseId != null ? (exMap.get(activeExerciseId) ?? null) : null;
+  const activeCanOneArm = canChooseArm(activeExercise?.load_multiplier);
+  const activeAssisted = activeExercise?.is_assisted ?? false; // §18 보조 머신 종목
   // §10.2 활성 카드의 sticky 타겟 — 미지정이면 종목 기본 타겟
   const activeDefaultTarget = activeExercise?.default_target ?? "";
-  const activeTarget: TargetCode =
-    (activeExerciseId != null ? targets[activeExerciseId] : undefined) ?? activeDefaultTarget;
+  // §19 종목의 기본 타겟 묶음(대표 + 추가)과 이 카드의 타겟 묶음
+  const activeDefaultTargets = useMemo(
+    () => targetList(activeDefaultTarget, activeExercise?.extra_default_targets),
+    [activeDefaultTarget, activeExercise?.extra_default_targets],
+  );
+  const activeTargets: TargetCode[] =
+    (activeExerciseId != null ? targets[activeExerciseId] : undefined) ?? activeDefaultTargets;
+  const activeTarget: TargetCode = activeTargets[0] ?? activeDefaultTarget;
 
   const groups = useMemo<LGroup[]>(() => {
     const list: LGroup[] = [];
-    const byEx = new Map<number, LGroup>();
+    const byKey = new Map<string, LGroup>();
     const seen = new Set<string>();
-    const groupFor = (exId: number, name?: string, defaultTarget?: TargetCode) => {
-      let g = byEx.get(exId);
+    // §17.2 카드 = block_key가 같은 세트. 키가 없는 세트(옛 대기 세트)는 서버와 같은 규칙으로
+    // 놓는다: 맨 아래 카드가 같은 종목이면 거기에 잇고, 아니면 새 카드.
+    const groupFor = (
+      blockKey: string | null | undefined,
+      exId: number,
+      name?: string,
+      defaultTarget?: TargetCode,
+      defaultExtra?: TargetCode[],
+    ) => {
+      let key = blockKey;
+      if (!key) {
+        const tail = list[list.length - 1];
+        key = tail && tail.exercise_id === exId ? tail.key : `local-${exId}-${list.length}`;
+      }
+      let g = byKey.get(key);
       if (!g) {
         const ex = exMap.get(exId);
         g = {
+          key,
           exercise_id: exId,
           name_ko: name ?? ex?.name_ko ?? `종목 ${exId}`,
           default_target: defaultTarget ?? ex?.default_target ?? "",
+          default_extra: defaultExtra ?? ex?.extra_default_targets ?? [],
           sets: [],
         };
-        byEx.set(exId, g);
+        byKey.set(key, g);
         list.push(g);
       }
       return g;
@@ -474,7 +540,9 @@ export default function Log() {
 
     if (!boundary && serverSession) {
       for (const g of serverSession.exercises) {
-        const lg = groupFor(g.exercise_id, g.name_ko, g.default_target);
+        const lg = groupFor(
+          g.block_key, g.exercise_id, g.name_ko, g.default_target, g.extra_default_targets,
+        );
         for (const s of g.sets) {
           if (s.client_id) seen.add(s.client_id);
           const pr = s.client_id ? prFlagsRef.current.get(s.client_id) : undefined;
@@ -487,9 +555,11 @@ export default function Log() {
             is_warmup: s.is_warmup,
             volume_kg: s.volume_kg,
             target: s.target,
+            extra_targets: s.extra_targets ?? [],
             technique: s.technique ?? null,
             machine_id: s.machine_id ?? null,
             machine_name: s.machine_name ?? null,
+            is_one_arm: s.is_one_arm ?? false,
             created_ms: parseTs(s.created_at),
             pending: false,
             prW: pr?.w ?? false,
@@ -504,7 +574,7 @@ export default function Log() {
       if (boundary && !(s.client_id != null && postBoundaryIdsRef.current.has(s.client_id))) continue;
       if (!boundary && serverSession && s.session_id !== serverSession.id) continue;
       if (s.client_id) seen.add(s.client_id);
-      groupFor(s.exercise_id).sets.push({
+      groupFor(s.block_key, s.exercise_id).sets.push({
         key: s.client_id ?? `srv-${s.id}`,
         id: s.id,
         client_id: s.client_id,
@@ -513,9 +583,11 @@ export default function Log() {
         is_warmup: s.is_warmup,
         volume_kg: s.volume_kg,
         target: s.target,
+        extra_targets: s.extra_targets ?? [],
         technique: s.technique ?? null,
         machine_id: s.machine_id ?? null,
         machine_name: s.machine_name ?? null,
+        is_one_arm: s.is_one_arm ?? false,
         created_ms: parseTs(s.created_at),
         pending: false,
         prW: s.is_weight_pr,
@@ -528,7 +600,7 @@ export default function Log() {
       if (seen.has(o.client_id)) continue;
       if (boundary && !postBoundaryIdsRef.current.has(o.client_id)) continue;
       seen.add(o.client_id);
-      const g = groupFor(o.exercise_id);
+      const g = groupFor(o.block_key, o.exercise_id);
       g.sets.push({
         key: o.client_id,
         id: null,
@@ -538,9 +610,13 @@ export default function Log() {
         is_warmup: o.is_warmup,
         volume_kg: null,
         target: o.target ?? g.default_target,
+        // §19 추가 타겟을 안 정한 대기 세트는 서버 규칙대로: 대표가 종목 기본이면 종목의 추가 기본 타겟
+        extra_targets:
+          o.extra_targets ?? (o.target == null || o.target === g.default_target ? g.default_extra : []),
         technique: o.technique ?? null,
         machine_id: o.machine_id ?? null,
         machine_name: o.machine_name ?? null,
+        is_one_arm: o.is_one_arm ?? false,
         created_ms: parseTs(o.queued_at),
         pending: true,
         prW: false,
@@ -560,7 +636,9 @@ export default function Log() {
           sum +
           g.sets.reduce(
             (s2, s) =>
-              s.is_warmup ? s2 : s2 + (s.volume_kg ?? estVolume(g.exercise_id, s.weight_kg, s.reps)),
+              s.is_warmup
+                ? s2
+                : s2 + (s.volume_kg ?? estVolume(g.exercise_id, s.weight_kg, s.reps, s.is_one_arm)),
             0,
           ),
         0,
@@ -574,7 +652,11 @@ export default function Log() {
     return Math.floor((Math.max(...times) - Math.min(...times)) / 60_000);
   }, [allSets]);
 
-  const activeGroup = groups.find((g) => g.exercise_id === activeExerciseId) ?? null;
+  // 진행 중인 카드 — 아직 세트가 없는 새 카드면 null (빈 카드를 맨 아래에 따로 그린다)
+  const activeGroup =
+    activeExerciseId != null && activeBlockKey != null
+      ? (groups.find((g) => g.key === activeBlockKey && g.exercise_id === activeExerciseId) ?? null)
+      : null;
 
   // §15.3 카드의 머신 = 이 세션에서 직접 고른 값 → 이 카드 마지막 세트의 머신 → 지난번에 쓴 머신.
   // 직접 고른 값은 null(머신 없음)도 유효하다. 다음 세트는 이 머신으로 저장된다.
@@ -634,7 +716,12 @@ export default function Log() {
     awaitLastRecordRef.current = null;
     if (lastRecord && lastRecord.sets.length > 0) {
       const last = lastRecord.sets[lastRecord.sets.length - 1];
-      setStepper({ weight_kg: last.weight_kg, reps: last.reps });
+      setStepper({
+        weight_kg: last.weight_kg,
+        reps: last.reps,
+        // §17.1 양팔/한팔도 지난번 값으로 — 이 카드에서 직접 골랐으면 그대로 둔다
+        ...(armTouchedRef.current ? {} : { is_one_arm: last.is_one_arm ?? false }),
+      });
     }
   }, [activeExerciseId, lastRecordSettled, lastRecord, setStepper]);
 
@@ -667,9 +754,12 @@ export default function Log() {
                       volume_kg: updated.volume_kg,
                       target: updated.target,
                       target_ko: updated.target_ko,
+                      extra_targets: updated.extra_targets,
+                      extra_targets_ko: updated.extra_targets_ko,
                       technique: updated.technique,
                       machine_id: updated.machine_id,
                       machine_name: updated.machine_name,
+                      is_one_arm: updated.is_one_arm,
                     }
                   : x,
               ),
@@ -679,22 +769,16 @@ export default function Log() {
     );
   }, []);
 
-  // 소급 적용 실행 (§10.2 타겟 · §15.3 머신) — 저장된 세트는 PATCH, 전송 대기(outbox) 세트는 id가 없어
+  // 소급 적용 실행 (§10.2 타겟 · §15.3 머신 · §17.1 한팔/양팔) — 저장된 세트는 PATCH, 전송 대기(outbox) 세트는 id가 없어
   // PATCH 불가하므로 localStorage 큐의 값을 직접 갱신 (소급 완전성).
   // 설정(물어보기/항상 적용/적용 안 함) 분기와 확인 다이얼로그는 useBackfill이 담당.
   const backfill = useBackfill(async (t) => {
     setInputError(null);
-    if (t.kind === "target") updateOutboxTarget(t.clientIds, t.code);
-    else updateOutboxMachine(t.clientIds, t.machine);
+    if (t.kind === "target") updateOutboxTarget(t.clientIds, t.codes);
+    else if (t.kind === "machine") updateOutboxMachine(t.clientIds, t.machine);
+    else updateOutboxOneArm(t.clientIds, t.oneArm);
     try {
-      for (const id of t.ids) {
-        mergeUpdatedSet(
-          await updateSet(
-            id,
-            t.kind === "target" ? { target: t.code } : { machine_id: t.machine?.id ?? null },
-          ),
-        );
-      }
+      for (const id of t.ids) mergeUpdatedSet(await updateSet(id, backfillPatch(t)));
     } catch (e) {
       setInputError(apiErrorMessage(e));
     }
@@ -723,16 +807,28 @@ export default function Log() {
     setPickerOpen(false);
     setEditingKey(null);
     setInputError(null);
-    setActiveExercise(ex.id);
+    // §17.2 맨 아래 카드가 같은 종목이면 그 카드에 잇고, 아니면 맨 아래에 새 카드를 만든다 —
+    // 앞에서 한 종목을 뒤에서 다시 해도 앞 카드로 돌아가지 않는다
+    const tail = groups[groups.length - 1];
+    const g = tail && tail.exercise_id === ex.id ? tail : null;
+    setActiveExercise(ex.id, g ? g.key : newBlockKey());
     stepperTouchedRef.current = false;
-    const g = groups.find((x) => x.exercise_id === ex.id);
-    const last = g?.sets[g.sets.length - 1];
+    armTouchedRef.current = false;
+    // 프리필 ① 이 세션 같은 종목의 직전 세트 — 앞쪽 다른 카드에 있어도 쓴다 (§5.3)
+    const prevCard = g ?? [...groups].reverse().find((x) => x.exercise_id === ex.id);
+    const last = prevCard?.sets[prevCard.sets.length - 1];
     if (last) {
-      setStepper({ weight_kg: last.weight_kg, reps: last.reps, is_warmup: false, technique: null });
+      setStepper({
+        weight_kg: last.weight_kg,
+        reps: last.reps,
+        is_warmup: false,
+        technique: null,
+        is_one_arm: last.is_one_arm,
+      });
       awaitLastRecordRef.current = null;
     } else {
       // 프리필 ③ 빈 값 (§5.3) — 임의 기본 중량을 넣지 않는다
-      setStepper({ weight_kg: 0, reps: 8, is_warmup: false, technique: null });
+      setStepper({ weight_kg: 0, reps: 8, is_warmup: false, technique: null, is_one_arm: false });
       awaitLastRecordRef.current = ex.id;
     }
     // §15.4 머신으로 찾아 들어왔으면 그 머신을 카드에 건다 (지난번 머신보다 우선)
@@ -755,17 +851,26 @@ export default function Log() {
   const openGroup = (g: LGroup) => {
     setEditingKey(null);
     setInputError(null);
-    setActiveExercise(g.exercise_id);
+    setActiveExercise(g.exercise_id, g.key);
     pushRecent(g.exercise_id);
     awaitLastRecordRef.current = null;
     stepperTouchedRef.current = false;
+    armTouchedRef.current = false;
     const last = g.sets[g.sets.length - 1];
-    if (last) setStepper({ weight_kg: last.weight_kg, reps: last.reps, is_warmup: false, technique: null });
+    if (last) {
+      setStepper({
+        weight_kg: last.weight_kg,
+        reps: last.reps,
+        is_warmup: false,
+        technique: null,
+        is_one_arm: last.is_one_arm,
+      });
+    }
   };
 
   const completeSet = async () => {
     if (activeExerciseId == null) return;
-    const { weight_kg, reps, is_warmup, technique } = stepper;
+    const { weight_kg, reps, is_warmup, technique, is_one_arm } = stepper;
     const err = validateSetInput(weight_kg, reps);
     if (err) {
       setInputError(err);
@@ -780,6 +885,8 @@ export default function Log() {
     const machine = activeMachine;
     const st = useAppStore.getState();
     if (st.stickyDate != null && st.stickyDate !== todayStr()) st.clearSticky();
+    // §19 이 카드에서 고른 타겟 묶음 (없으면 종목 기본 — 서버가 채운다)
+    const stickyTargets = useAppStore.getState().targets[activeExerciseId];
     const before = new Set(getOutbox().map((i) => i.client_id));
     const promise = saveSet({
       date: todayStr(),
@@ -789,10 +896,14 @@ export default function Log() {
       is_warmup,
       technique,
       new_session: isNewSession || undefined,
-      // §10.2 카드 sticky 타겟 — 미지정이면 필드 자체를 생략 (종목 기본 타겟)
-      target: useAppStore.getState().targets[activeExerciseId],
+      // §10.2 카드 sticky 타겟 — 미지정이면 필드 자체를 생략 (종목 기본 타겟 묶음, §19)
+      ...(stickyTargets ? targetFields(stickyTargets) : {}),
       // §15.1 카드의 머신 (없으면 null = 머신 없음)
       machine,
+      // §17.1 한팔 세트 — 고를 수 있는 종목에서만 보낸다
+      is_one_arm: activeCanOneArm && is_one_arm,
+      // §17.2 이 세트가 들어갈 카드
+      block_key: activeBlockKey ?? undefined,
     });
     const mine = getOutbox().find((i) => !before.has(i.client_id));
     if (mine && boundaryRef.current) postBoundaryIdsRef.current.add(mine.client_id);
@@ -842,16 +953,33 @@ export default function Log() {
 
   // §10.2 타겟 선택 (카드 단위 sticky): 이후 저장 세트에 자동 적용.
   // 이미 저장된 이 세션 같은 종목 세트는 설정에 따라 소급 (backfill.request).
-  const applyTarget = async (code: TargetCode) => {
+  // §19: codes는 타겟 묶음(1~3개, 대표가 맨 앞).
+  const applyTarget = async (codes: TargetCode[]) => {
     setTargetSheetOpen(false);
-    if (activeExerciseId == null) return;
-    if (code === activeTarget) return;
-    setTarget(activeExerciseId, code === activeDefaultTarget ? null : code);
-    const g = groups.find((x) => x.exercise_id === activeExerciseId);
-    const changed = (g?.sets ?? []).filter((s) => s.target !== code);
+    if (activeExerciseId == null || codes.length === 0) return;
+    if (sameTargets(codes, activeTargets)) return;
+    setTarget(activeExerciseId, sameTargets(codes, activeDefaultTargets) ? null : codes);
+    const changed = (activeGroup?.sets ?? []).filter(
+      (s) => !sameTargets(targetList(s.target, s.extra_targets), codes),
+    );
     await backfill.request({
       kind: "target",
-      code,
+      codes,
+      ids: changed.filter((s) => s.id != null).map((s) => s.id as number),
+      clientIds: changed.filter((s) => s.id == null && s.client_id != null).map((s) => s.client_id as string),
+    });
+  };
+
+  // §17.1 양팔/한팔 (카드 단위 sticky): 이후 저장 세트에 적용.
+  // 이 카드에 이미 저장된 세트는 설정에 따라 소급 (backfill.request).
+  const applyOneArm = async (oneArm: boolean) => {
+    if (oneArm === stepper.is_one_arm) return;
+    armTouchedRef.current = true;
+    setStepper({ is_one_arm: oneArm });
+    const changed = (activeGroup?.sets ?? []).filter((s) => s.is_one_arm !== oneArm);
+    await backfill.request({
+      kind: "one_arm",
+      oneArm,
       ids: changed.filter((s) => s.id != null).map((s) => s.id as number),
       clientIds: changed.filter((s) => s.id == null && s.client_id != null).map((s) => s.client_id as string),
     });
@@ -885,7 +1013,10 @@ export default function Log() {
           <SetEditor
             set={s}
             defaultTarget={g.default_target}
+            defaultExtra={g.default_extra}
             region={activeRegion}
+            canOneArm={canChooseArm(exMap.get(g.exercise_id)?.load_multiplier)}
+            assisted={exMap.get(g.exercise_id)?.is_assisted ?? false}
             weightStep={weightStep}
             onSaved={applySetUpdate}
             onDeleted={() => applySetDelete(s.id as number)}
@@ -924,10 +1055,11 @@ export default function Log() {
             </span>
           ) : null}
           <TechniqueBadge technique={s.technique} />
+          <OneArmBadge on={s.is_one_arm} />
           {/* §10.2 종목 기본과 다른 타겟만 뱃지 — 기본이면 노이즈 없음 */}
-          {s.target !== g.default_target ? (
+          {!sameTargets(targetList(s.target, s.extra_targets), targetList(g.default_target, g.default_extra)) ? (
             <span className="shrink-0 rounded-tag bg-accent-glow px-1.5 py-0.5 text-[10px] font-semibold text-accent">
-              {nameOf(s.target)}
+              {targetsLabel(nameOf, targetList(s.target, s.extra_targets))}
             </span>
           ) : null}
           {/* §15.1 카드의 머신과 다른 세트만 뱃지 — 같으면 카드 머신 칩이 대신 말한다 */}
@@ -959,7 +1091,7 @@ export default function Log() {
   const renderCollapsedCard = (g: LGroup) => {
     const machine = cardMachine(g.exercise_id, g.sets);
     return (
-      <Card key={g.exercise_id} variant="sunken" onClick={() => openGroup(g)}>
+      <Card key={g.key} variant="sunken" onClick={() => openGroup(g)}>
         <div className="flex items-center justify-between gap-2">
           <h2 className="truncate font-semibold">{g.name_ko}</h2>
           <span className="flex shrink-0 items-center gap-2">
@@ -999,7 +1131,11 @@ export default function Log() {
     const restOver = restStartedAt != null && restElapsedMs >= restTargetMs;
     const restPct = restStartedAt != null ? Math.min(100, (restElapsedMs / restTargetMs) * 100) : 0;
     return (
-      <Card key={`active-${activeExerciseId}`} variant="live" className="flex flex-col gap-3">
+      <Card
+        key={`active-${activeBlockKey ?? activeExerciseId}`}
+        variant="live"
+        className="flex flex-col gap-3"
+      >
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
             <h2 className="truncate text-base font-extrabold dark:text-[17px] dark:font-bold">
@@ -1009,7 +1145,9 @@ export default function Log() {
             {activeTarget ? (
               <TargetChipButton
                 value={activeTarget}
+                extra={activeTargets.slice(1)}
                 defaultCode={activeDefaultTarget}
+                defaultExtra={activeDefaultTargets.slice(1)}
                 onClick={() => setTargetSheetOpen(true)}
               />
             ) : null}
@@ -1045,7 +1183,7 @@ export default function Log() {
           {/* 중량 웰(flex 1.4): 스테퍼 + 퀵칩이 같은 웰 안에 보이도록 동일 bg로 감쌈 */}
           <div className="flex min-w-0 flex-[1.4] flex-col rounded-well bg-well">
             <Stepper
-              label={isDark ? "KG" : "중량 kg"}
+              label={activeAssisted ? (isDark ? "보조 KG" : "보조 kg") : isDark ? "KG" : "중량 kg"}
               value={stepper.weight_kg}
               step={weightStep}
               onChange={(v) => {
@@ -1079,12 +1217,24 @@ export default function Log() {
             className="min-w-0 flex-1"
           />
         </div>
-        <div className="flex items-center gap-3">
+        {/* §18 보조 머신 종목 — 적는 중량이 보조 중량임을 알린다 */}
+        {activeAssisted ? (
+          <p className="px-1 text-[11px] text-muted">
+            {latestBw > 0
+              ? `보조 머신 — 볼륨은 (체중 ${fmtWeight(latestBw)}kg − 보조 중량) × 횟수`
+              : "보조 머신 — 체중을 기록해야 볼륨이 계산됩니다 (체중 − 보조 중량)"}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <WarmupToggle
             on={stepper.is_warmup}
             onToggle={() => setStepper({ is_warmup: !stepper.is_warmup })}
           />
           <TechniqueChip value={stepper.technique} onChange={(t) => setStepper({ technique: t })} />
+          {/* §17.1 양팔/한팔 — 덤벨 한 개 무게를 적는 종목(중량 배수 > 1)에만 */}
+          {activeCanOneArm ? (
+            <ArmChip oneArm={stepper.is_one_arm} onChange={(v) => void applyOneArm(v)} />
+          ) : null}
           {inputError ? <p className="min-w-0 text-sm text-danger">{inputError}</p> : null}
         </div>
         <Button size="lg" full onClick={() => void completeSet()}>
@@ -1172,7 +1322,7 @@ export default function Log() {
           </Card>
         ) : null}
         {groups.map((g) =>
-          g.exercise_id === activeExerciseId ? renderActiveCard(g) : renderCollapsedCard(g),
+          activeGroup != null && g.key === activeGroup.key ? renderActiveCard(g) : renderCollapsedCard(g),
         )}
         {activeExerciseId != null && !activeGroup ? renderActiveCard(null) : null}
         <DashedAddButton onClick={() => setPickerOpen(true)}>＋ 종목 추가</DashedAddButton>
@@ -1192,11 +1342,11 @@ export default function Log() {
       {/* §10.2 타겟 부위 선택 시트 — 카드 단위 sticky */}
       <TargetSheet
         open={targetSheetOpen}
-        value={activeTarget}
-        defaultCode={activeDefaultTarget || undefined}
+        values={activeTargets}
+        defaultCodes={activeDefaultTargets}
         description="선택하면 이 종목의 이후 세트에 자동 적용됩니다. 새 세션은 항상 종목 기본 타겟에서 시작합니다."
         onClose={() => setTargetSheetOpen(false)}
-        onSelect={(code) => void applyTarget(code)}
+        onConfirm={(codes) => void applyTarget(codes)}
       />
       {/* §15.3 머신 선택 시트 — 카드 단위, 다음 세션에도 지난번 머신이 기본값 */}
       <MachineSheet
@@ -1207,7 +1357,7 @@ export default function Log() {
         onClose={() => setMachineSheetOpen(false)}
         onSelect={(m) => void applyMachine(m)}
       />
-      {/* 소급 적용 확인 (타겟·머신) — 설정 "물어보기"일 때만 열린다 */}
+      {/* 소급 적용 확인 (타겟·머신·한팔) — 설정 "물어보기"일 때만 열린다 */}
       <BackfillModal
         prompt={backfill.prompt}
         onResolve={(apply, remember) => void backfill.resolve(apply, remember)}

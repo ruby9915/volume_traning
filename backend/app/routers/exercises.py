@@ -13,7 +13,12 @@ from ..schemas import (
     LastRecordOut,
 )
 from ..seed import replace_secondary_targets, tags_to_text
-from .catalog import target_id_or_422
+from .catalog import (
+    extra_target_ids_or_422,
+    extra_targets_of,
+    replace_extra_targets,
+    target_id_or_422,
+)
 
 router = APIRouter(prefix="/api", tags=["exercises"])
 
@@ -57,6 +62,10 @@ def _last_machines(
     return {r["exercise_id"]: r for r in rows}
 
 
+# §19 종목의 추가 기본 타겟 저장 위치
+_EXTRA = ("exercise_extra_target", "exercise_id")
+
+
 def _split_tags(text: str | None) -> list[str]:
     return [t.strip() for t in (text or "").split(",") if t.strip()]
 
@@ -97,6 +106,7 @@ def _to_out(
     user: CurrentUser,
     secondaries: list[sqlite3.Row] = (),
     last_machine: sqlite3.Row | None = None,
+    extras: list[sqlite3.Row] = (),
 ) -> ExerciseOut:
     if row["default_target"] is None:
         # 마이그레이션이 채우지 못한 행 — 숨기지 말고 드러낸다 (§10.3)
@@ -109,12 +119,15 @@ def _to_out(
         tags=_split_tags(row["tags"]),
         default_target=row["default_target"],
         default_target_ko=row["default_target_ko"],
+        extra_default_targets=[r["code"] for r in extras],
+        extra_default_targets_ko=[r["name_ko"] for r in extras],
         secondary_targets=[r["code"] for r in secondaries],
         secondary_targets_ko=[r["name_ko"] for r in secondaries],
         last_machine_id=last_machine["machine_id"] if last_machine else None,
         last_machine_name=last_machine["machine_name"] if last_machine else None,
         bodyweight_factor=row["bodyweight_factor"],
         load_multiplier=row["load_multiplier"],
+        is_assisted=bool(row["is_assisted"]),
         is_builtin=bool(row["is_builtin"]),
         is_archived=bool(row["is_archived"]),
         is_own=row["user_id"] == user.id,
@@ -130,6 +143,14 @@ def _get_visible_row(db: sqlite3.Connection, user: CurrentUser, exercise_id: int
     if row is None:
         raise HTTPException(status_code=404, detail="종목을 찾을 수 없습니다")
     return row
+
+
+def _check_assisted(is_assisted: bool, bodyweight_factor: float) -> None:
+    """§18.1: 보조 머신 종목의 유효 중량은 (체중 계수 × 체중 − 보조 중량) — 계수가 0이면 늘 0이 된다."""
+    if is_assisted and bodyweight_factor <= 0:
+        raise HTTPException(
+            status_code=422, detail="보조 머신 종목은 체중 계수가 0보다 커야 합니다 (보통 1)"
+        )
 
 
 def _require_editable(row: sqlite3.Row, user: CurrentUser) -> None:
@@ -153,8 +174,13 @@ def list_exercises(
     ).fetchall()
     secondaries = _secondaries(db, [r["id"] for r in rows])
     last_machines = _last_machines(db, user.id)
+    extras = extra_targets_of(db, *_EXTRA, [r["id"] for r in rows])
     return [
-        _to_out(r, user, secondaries.get(r["id"], []), last_machines.get(r["id"])) for r in rows
+        _to_out(
+            r, user, secondaries.get(r["id"], []), last_machines.get(r["id"]),
+            extras.get(r["id"], []),
+        )
+        for r in rows
     ]
 
 
@@ -165,6 +191,7 @@ def _out_one(db: sqlite3.Connection, user: CurrentUser, exercise_id: int) -> Exe
         user,
         _secondaries(db, [exercise_id]).get(exercise_id, []),
         _last_machines(db, user.id, exercise_id).get(exercise_id),
+        extra_targets_of(db, *_EXTRA, [exercise_id]).get(exercise_id, []),
     )
 
 
@@ -193,17 +220,21 @@ def create_exercise(
         raise HTTPException(status_code=409, detail="같은 이름의 종목이 이미 있습니다")
     target_id = target_id_or_422(db, payload.default_target)
     secondary_ids = _secondary_ids_or_422(db, payload.secondary_targets, target_id)
+    extra_ids = extra_target_ids_or_422(db, payload.extra_default_targets, target_id)
+    _check_assisted(payload.is_assisted, payload.bodyweight_factor)
     cur = db.execute(
         "INSERT INTO exercise (name_ko, name_en, bodyweight_factor, load_multiplier, note,"
-        " base_movement, tags, aliases, default_target_id, user_id, is_builtin)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        " base_movement, tags, aliases, default_target_id, user_id, is_builtin, is_assisted)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
         (
             payload.name_ko, payload.name_en, payload.bodyweight_factor,
             payload.load_multiplier, payload.note, payload.base_movement,
             tags_to_text(payload.tags), payload.aliases, target_id, user.id,
+            int(payload.is_assisted),
         ),
     )
     replace_secondary_targets(db, cur.lastrowid, secondary_ids)
+    replace_extra_targets(db, *_EXTRA, cur.lastrowid, extra_ids)
     return _out_one(db, user, cur.lastrowid)
 
 
@@ -244,8 +275,29 @@ def update_exercise(
             "DELETE FROM exercise_secondary_target WHERE exercise_id = ? AND target_id = ?",
             (exercise_id, new_default_id),
         )
+    # §19 추가 기본 타겟: 보내면 교체(빈 배열 = 해제, null은 무시). 안 보냈는데 대표 타겟이 바뀌어
+    # 추가 타겟과 같아지면 그 추가 타겟만 뺀다.
+    extra_ids: list[int] | None = None
+    extra_codes = data.pop("extra_default_targets", None)
+    if extra_codes is not None:
+        extra_ids = extra_target_ids_or_422(db, extra_codes, new_default_id)
+    elif "default_target_id" in data:
+        db.execute(
+            "DELETE FROM exercise_extra_target WHERE exercise_id = ? AND target_id = ?",
+            (exercise_id, new_default_id),
+        )
     if "is_archived" in data:
         data["is_archived"] = int(data["is_archived"])
+    if "is_assisted" in data:
+        if data["is_assisted"] is None:
+            data.pop("is_assisted")  # NOT NULL 칸 — 명시적 null은 "바꾸지 않음"
+        else:
+            data["is_assisted"] = int(data["is_assisted"])
+    factor = data.get("bodyweight_factor")
+    _check_assisted(
+        bool(data.get("is_assisted", row["is_assisted"])),
+        row["bodyweight_factor"] if factor is None else factor,
+    )
     if data:
         assignments = ", ".join(f"{k} = ?" for k in data)
         db.execute(
@@ -254,6 +306,8 @@ def update_exercise(
         )
     if secondary_ids is not None:
         replace_secondary_targets(db, exercise_id, secondary_ids)
+    if extra_ids is not None:
+        replace_extra_targets(db, *_EXTRA, exercise_id, extra_ids)
     return _out_one(db, user, exercise_id)
 
 
@@ -330,7 +384,7 @@ def last_record(
     if last is None:
         raise HTTPException(status_code=404, detail="이전 기록이 없습니다")
     sets = db.execute(
-        "SELECT ws.weight_kg, ws.reps, ws.is_warmup FROM workout_set ws"
+        "SELECT ws.weight_kg, ws.reps, ws.is_warmup, ws.is_one_arm FROM workout_set ws"
         f" WHERE ws.session_id = ? AND ws.exercise_id = ?{scope_sql} ORDER BY ws.set_index",
         (last["session_id"], exercise_id, *scope_params),
     ).fetchall()
@@ -344,6 +398,7 @@ def last_record(
                 "weight_kg": r["weight_kg"],
                 "reps": r["reps"],
                 "is_warmup": bool(r["is_warmup"]),
+                "is_one_arm": bool(r["is_one_arm"]),
             }
             for r in sets
         ],

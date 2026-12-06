@@ -165,6 +165,9 @@ export interface Exercise {
   tags: string[]; // 장비·자세·그립·각도 등 자유 태그 (이름과 무관)
   default_target: TargetCode; // 기본 타겟 — 세트 저장 시 미지정이면 이 값
   default_target_ko: string;
+  // §19 추가 기본 타겟 — 이 종목의 세트가 기본으로 함께 갖는 타겟 (대표 타겟 뒤, 최대 2개)
+  extra_default_targets: TargetCode[];
+  extra_default_targets_ko: string[];
   // §11.2 보조(협응) 근육 — 간접 볼륨 후보. 기본 타겟과 같은 근육은 없다
   secondary_targets: TargetCode[];
   secondary_targets_ko: string[];
@@ -174,6 +177,9 @@ export interface Exercise {
   last_machine_name: string | null;
   bodyweight_factor: number;
   load_multiplier: number;
+  // §18 보조 머신 종목(어시스티드 딥스·풀업) — 세트의 weight_kg는 "머신이 덜어 주는 무게".
+  // 볼륨 = (체중 계수 × 체중 − 보조 중량) × 횟수, 중량 PR·추정 1RM에서는 빠진다
+  is_assisted: boolean;
   is_builtin: boolean;
   is_archived: boolean;
   is_own: boolean; // 내 커스텀 종목 (수정·삭제 가능). 내장은 관리자만
@@ -187,9 +193,11 @@ export interface ExerciseCreateRequest {
   base_movement?: string | null;
   tags?: string[];
   default_target: TargetCode;
+  extra_default_targets?: TargetCode[]; // §19 ≤2 — 빈 배열 = 해제. 대표와 같은 코드는 서버가 뺀다
   secondary_targets?: TargetCode[]; // ≤5, 기본 타겟과 같으면 422
   bodyweight_factor?: number;
   load_multiplier?: number;
+  is_assisted?: boolean; // §18 — true면 체중 계수가 0보다 커야 한다 (아니면 422)
   note?: string | null;
   aliases?: string | null;
 }
@@ -213,6 +221,7 @@ export interface LastRecordSet {
   weight_kg: number;
   reps: number;
   is_warmup: boolean;
+  is_one_arm: boolean; // §17.1 — 기록 화면 한팔/양팔 칩의 기본값
 }
 
 // GET /api/exercises/{id}/last-record?machine= — 기록 없으면 null.
@@ -242,10 +251,17 @@ export interface SaveSetInput {
   note?: string;
   // §10.2 세트 타겟 — 미지정/null = 종목 기본 타겟
   target?: TargetCode | null;
+  // §19 추가 타겟(≤2). 미지정이면 대표 타겟이 종목 기본일 때 종목의 추가 기본 타겟을 따른다.
+  // 빈 배열 = 대표 타겟 하나만
+  extra_targets?: TargetCode[];
   technique?: Technique | null; // §14 운동 방식 — 미지정/null = 일반 세트
   machine?: MachineRef | null; // §15.1 세트를 수행한 머신 — 미지정/null = 머신 없음
   // §3.7B 세션 직접 귀속 — 지정 시 lazy 생성 생략, 그 세션에 직접 추가 (date 불일치 시 422)
   session_id?: number;
+  // §17.1 한팔 세트 — 볼륨에 종목의 중량 배수를 곱하지 않는다 (배수 1 이하 종목이면 서버가 무시)
+  is_one_arm?: boolean;
+  // §17.2 이 세트가 들어갈 종목 카드 — 미지정이면 서버가 정한다(마지막 세트가 같은 종목이면 그 카드)
+  block_key?: string;
 }
 
 // POST /api/sets 본문 — 머신은 id만 보낸다
@@ -284,10 +300,14 @@ export interface OutboxItem {
   note?: string;
   // v1 큐 항목(intent_muscle)은 무시된다 — 서버가 종목 기본 타겟을 채운다
   target?: TargetCode | null;
+  extra_targets?: TargetCode[]; // §19 — 옛 큐 항목에는 없다(서버가 정한다)
   // §15.1 — 옛 큐 항목에는 없다(= 머신 없음). 이름은 대기 세트 표시용이고 전송하지 않는다
   machine_id?: number | null;
   machine_name?: string | null;
   session_id?: number;
+  // §17 — 옛 큐 항목에는 없다 (= 양팔, 카드는 서버가 정함)
+  is_one_arm?: boolean;
+  block_key?: string;
   queued_at: string; // ISO datetime
 }
 
@@ -305,11 +325,15 @@ export interface WorkoutSet {
   volume_kg: number;
   is_weight_pr: boolean;
   is_e1rm_pr: boolean;
-  target: TargetCode; // 항상 존재
+  target: TargetCode; // 항상 존재 — 타겟이 여러 개면 대표 타겟
   target_ko: string;
+  extra_targets: TargetCode[]; // §19 추가 타겟 (고른 순서)
+  extra_targets_ko: string[];
   technique: Technique | null; // §14
   machine_id: number | null; // §15.1 (null = 머신 없음)
   machine_name: string | null;
+  is_one_arm: boolean; // §17.1
+  block_key: string | null; // §17.2 (null = v9 서버가 저장한 세트)
 }
 
 export interface SetUpdateRequest {
@@ -317,8 +341,11 @@ export interface SetUpdateRequest {
   reps?: number;
   is_warmup?: boolean;
   target?: TargetCode | null; // null 전송 = 종목 기본 타겟으로 되돌리기
+  // §19 추가 타겟 교체. target만 보내고 이 칸을 빼면 서버가 추가 타겟을 비운다
+  extra_targets?: TargetCode[];
   technique?: Technique | null; // §14 null 전송 = 일반 세트
   machine_id?: number | null; // §15.1 null 전송 = 머신 없음
+  is_one_arm?: boolean; // §17.1
 }
 
 // ---------- Sessions ----------
@@ -357,19 +384,27 @@ export interface SessionSetRecord {
   created_at: string;
   target: TargetCode;
   target_ko: string;
+  extra_targets: TargetCode[]; // §19 추가 타겟
+  extra_targets_ko: string[];
   technique: Technique | null; // §14
   machine_id: number | null; // §15.1
   machine_name: string | null;
+  is_one_arm: boolean; // §17.1
 }
 
+// 세션 상세의 종목 카드 하나 (§17.2) — 같은 종목이 한 세션에 여러 카드로 나올 수 있다
 export interface SessionExerciseGroup {
+  block_key: string; // 카드 식별자 — 이 카드에 세트를 더할 때 block_key로 보낸다
   exercise_id: number;
   name_ko: string;
   default_target: TargetCode; // 종목 기본 타겟 — 세트 타겟과 다를 때만 뱃지 표시
+  load_multiplier: number; // 1보다 크면 한팔/양팔을 고를 수 있는 종목 (§17.1)
+  is_assisted: boolean; // §18 보조 머신 종목 — 세트의 weight_kg는 보조 중량
+  extra_default_targets: TargetCode[]; // §19 종목의 추가 기본 타겟
   sets: SessionSetRecord[];
 }
 
-// GET /api/sessions/{id} — 요약 필드(SessionSummary) + created_at + 종목별 그룹
+// GET /api/sessions/{id} — 요약 필드(SessionSummary) + created_at + 종목 카드 목록(입력 순서)
 export interface SessionDetail extends SessionSummary {
   created_at: string;
   exercises: SessionExerciseGroup[];

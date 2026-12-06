@@ -31,6 +31,7 @@ import { collapseLabel, useCollapsed } from "../hooks/useCollapsed";
 import { useFavorites } from "../hooks/useFavorites";
 import { useMe } from "../hooks/useMe";
 import { useTargets } from "../hooks/useTargets";
+import { targetList, targetsLabel } from "../components/target/targetList";
 
 type RegionFilter = Region | "all";
 const REGION_ORDER = Object.keys(REGION_NAMES_KO) as Region[];
@@ -153,7 +154,7 @@ export default function Exercises() {
     setEditing(ex);
     setCloneOf(null);
     setForm(formFromExercise(ex));
-    setAdvOpen(ex.bodyweight_factor > 0 || ex.load_multiplier !== 1);
+    setAdvOpen(ex.bodyweight_factor > 0 || ex.load_multiplier !== 1 || ex.is_assisted);
     setFormError(null);
     setFormOpen(true);
   }
@@ -163,7 +164,7 @@ export default function Exercises() {
     setEditing(null);
     setCloneOf(ex);
     setForm(formFromExercise(ex));
-    setAdvOpen(ex.bodyweight_factor > 0 || ex.load_multiplier !== 1);
+    setAdvOpen(ex.bodyweight_factor > 0 || ex.load_multiplier !== 1 || ex.is_assisted);
     setFormError(null);
     setFormOpen(true);
   }
@@ -314,7 +315,7 @@ export default function Exercises() {
             ) : null}
           </div>
           <div className="mt-0.5 truncate text-xs text-muted">
-            {nameOf(ex.default_target)}
+            {targetsLabel(nameOf, targetList(ex.default_target, ex.extra_default_targets))}
             {ex.name_en ? ` · ${ex.name_en}` : ""}
           </div>
           <TagChips ex={ex} className="mt-1" />
@@ -377,7 +378,7 @@ export default function Exercises() {
                     <button type="button" aria-label="즐겨찾기 해제" className="touch-target text-danger" onClick={() => favorites.toggle(ex.id)}>✕</button>
                   </>
                 ) : (
-                  <span className="text-xs text-muted">{nameOf(ex.default_target)}</span>
+                  <span className="text-xs text-muted">{targetsLabel(nameOf, targetList(ex.default_target, ex.extra_default_targets))}</span>
                 )}
               </li>
             ))}
@@ -454,7 +455,7 @@ export default function Exercises() {
                   >
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-muted">{ex.name_ko}</div>
-                      <div className="truncate text-xs text-faint">{nameOf(ex.default_target)}</div>
+                      <div className="truncate text-xs text-faint">{targetsLabel(nameOf, targetList(ex.default_target, ex.extra_default_targets))}</div>
                       <TagChips ex={ex} className="mt-1" />
                     </div>
                     {canEdit(ex) ? (

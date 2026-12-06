@@ -10,8 +10,9 @@ from app.seed_data.exercises import EXERCISES
 EXERCISE_KEYS = {
     "id", "name_ko", "name_en", "base_movement", "tags", "default_target", "default_target_ko",
     "secondary_targets", "secondary_targets_ko",  # §11.2
+    "extra_default_targets", "extra_default_targets_ko",  # §19
     "last_machine_id", "last_machine_name",  # §15.3
-    "bodyweight_factor", "load_multiplier",
+    "bodyweight_factor", "load_multiplier", "is_assisted",  # §18
     "is_builtin", "is_archived", "is_own", "note", "aliases",
 }
 MACHINE_KEYS = {"id", "brand", "model", "name_ko", "target"}

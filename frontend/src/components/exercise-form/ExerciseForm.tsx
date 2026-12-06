@@ -7,6 +7,7 @@ import { useMemo, useState } from "react";
 import type { Exercise, ExerciseCreateRequest, TargetCode } from "../../api/types";
 import { useTargets } from "../../hooks/useTargets";
 import TargetSheet from "../target/TargetSheet";
+import { targetList } from "../target/targetList";
 import { distinctBaseMovements, distinctTags, parseTags } from "./attributeUtils";
 
 export interface ExerciseFormValues {
@@ -14,9 +15,11 @@ export interface ExerciseFormValues {
   base_movement: string;
   tags: string[];
   default_target: TargetCode | null;
+  extra_default_targets: TargetCode[]; // §19 추가 기본 타겟 (대표 타겟 뒤, 최대 2개)
   secondary_targets: TargetCode[]; // §11.2 보조 근육 (간접 볼륨 후보)
   bodyweight_factor: string;
   load_multiplier: string;
+  is_assisted: boolean; // §18 보조 머신 종목 — 입력 중량을 체중에서 뺀다
 }
 
 export const MAX_SECONDARY = 5;
@@ -26,9 +29,11 @@ export const EMPTY_FORM: ExerciseFormValues = {
   base_movement: "",
   tags: [],
   default_target: null,
+  extra_default_targets: [],
   secondary_targets: [],
   bodyweight_factor: "0",
   load_multiplier: "1",
+  is_assisted: false,
 };
 
 export function formFromExercise(ex: Exercise): ExerciseFormValues {
@@ -37,9 +42,11 @@ export function formFromExercise(ex: Exercise): ExerciseFormValues {
     base_movement: ex.base_movement ?? "",
     tags: ex.tags,
     default_target: ex.default_target,
+    extra_default_targets: ex.extra_default_targets,
     secondary_targets: ex.secondary_targets,
     bodyweight_factor: String(ex.bodyweight_factor),
     load_multiplier: String(ex.load_multiplier),
+    is_assisted: ex.is_assisted,
   };
 }
 
@@ -52,6 +59,7 @@ export function validateForm(v: ExerciseFormValues): ExerciseCreateRequest | str
   if (!Number.isFinite(bw) || bw < 0 || bw > 1) return "체중 계수는 0~1 사이 숫자여야 합니다";
   const lm = Number(v.load_multiplier);
   if (!Number.isFinite(lm) || lm <= 0) return "중량 배수는 0보다 큰 숫자여야 합니다";
+  if (v.is_assisted && bw <= 0) return "보조 머신 종목은 체중 계수가 0보다 커야 합니다 (보통 1)";
   if (v.tags.length > 20) return "태그는 20개 이하로 입력하세요";
   if (v.tags.some((t) => t.length > 30)) return "태그는 30자 이하로 입력하세요";
   const secondary = v.secondary_targets.filter((c) => c !== v.default_target);
@@ -61,9 +69,11 @@ export function validateForm(v: ExerciseFormValues): ExerciseCreateRequest | str
     base_movement: v.base_movement.trim() || null,
     tags: v.tags,
     default_target: v.default_target,
+    extra_default_targets: v.extra_default_targets.filter((c) => c !== v.default_target),
     secondary_targets: secondary,
     bodyweight_factor: bw,
     load_multiplier: lm,
+    is_assisted: v.is_assisted,
   };
 }
 
@@ -221,7 +231,9 @@ export default function ExerciseForm({
       </label>
 
       <div>
-        <span className="text-sm text-muted">기본 타겟 부위 (필수 — 기록할 때 세트마다 바꿀 수 있음)</span>
+        <span className="text-sm text-muted">
+          기본 타겟 부위 (필수 — 기록할 때 세트마다 바꿀 수 있음. 두세 군데를 함께 노리는 종목은 여러 개 선택)
+        </span>
         <div className="mt-1.5">
           <button
             type="button"
@@ -230,7 +242,11 @@ export default function ExerciseForm({
               values.default_target ? "border-accent/40 bg-accent-glow font-semibold text-accent" : "border-line text-muted"
             }`}
           >
-            {values.default_target ? nameOf(values.default_target) : "타겟 선택"}
+            {values.default_target
+              ? targetList(values.default_target, values.extra_default_targets)
+                  .map((c) => nameOf(c))
+                  .join(" · ")
+              : "타겟 선택"}
           </button>
         </div>
       </div>
@@ -300,20 +316,45 @@ export default function ExerciseForm({
               />
               <span className="mt-1 block text-xs text-muted">양손 덤벨 동시 운동은 2 (한쪽 덤벨 무게로 입력)</span>
             </label>
+            {/* §18 보조 머신 종목 — 켜면서 체중 계수가 0이면 1로 맞춘다 (0이면 볼륨이 늘 0) */}
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-5 w-5 shrink-0 accent-accent"
+                checked={values.is_assisted}
+                onChange={(e) =>
+                  set({
+                    is_assisted: e.target.checked,
+                    ...(e.target.checked && !(Number(values.bodyweight_factor) > 0)
+                      ? { bodyweight_factor: "1" }
+                      : {}),
+                  })
+                }
+              />
+              <span>
+                <span className="text-sm text-muted">보조 머신 (어시스트)</span>
+                <span className="mt-1 block text-xs text-muted">
+                  무릎·발 받침이 몸을 밀어 올려 주는 머신. 적는 중량은 보조 중량이고, 볼륨은 (체중 − 보조 중량) × 횟수로
+                  계산합니다. 중량 PR에는 넣지 않습니다.
+                </span>
+              </span>
+            </label>
           </div>
         ) : null}
       </div>
 
       <TargetSheet
         open={targetOpen}
-        value={values.default_target}
+        values={values.default_target ? targetList(values.default_target, values.extra_default_targets) : []}
         description="이 종목을 기록할 때 기본으로 선택될 부위입니다. 기록 중에 세트마다 바꿀 수 있습니다."
         onClose={() => setTargetOpen(false)}
-        onSelect={(code) => {
+        onConfirm={(codes) => {
           // 기본 타겟이 바뀌어 보조 근육과 같은 근육이 되면 그 보조 근육은 뺀다 (서버 불변식과 동일)
+          const muscles = codes.map((c) => muscleOf(c));
           set({
-            default_target: code,
-            secondary_targets: values.secondary_targets.filter((c) => muscleOf(c) !== muscleOf(code)),
+            default_target: codes[0] ?? null,
+            extra_default_targets: codes.slice(1),
+            secondary_targets: values.secondary_targets.filter((c) => !muscles.includes(muscleOf(c))),
           });
           setTargetOpen(false);
         }}
@@ -325,7 +366,10 @@ export default function ExerciseForm({
         onClose={() => setSecondaryOpen(false)}
         onSelect={(code) => {
           setSecondaryOpen(false);
-          if (values.default_target && muscleOf(code) === muscleOf(values.default_target)) return;
+          const taken = values.default_target
+            ? targetList(values.default_target, values.extra_default_targets).map((c) => muscleOf(c))
+            : [];
+          if (taken.includes(muscleOf(code))) return;
           if (values.secondary_targets.includes(code)) return;
           set({ secondary_targets: [...values.secondary_targets, code] });
         }}

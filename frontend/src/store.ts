@@ -22,18 +22,29 @@ export interface StepperInput {
   reps: number;
   is_warmup: boolean;
   technique: Technique | null; // §14 운동 방식 — 종목 카드 안에서 sticky, 종목 바꾸면 초기화
+  // §17.1 한팔 세트 — 카드 안에서 sticky. 카드를 열 때 직전 세트(없으면 지난 기록)의 값으로 채운다
+  is_one_arm: boolean;
 }
 
 // 프리필 3순위는 "빈 값" (§5.3) — 임의 기본 중량 금지, 0에서 시작
-const DEFAULT_STEPPER: StepperInput = { weight_kg: 0, reps: 8, is_warmup: false, technique: null };
+const DEFAULT_STEPPER: StepperInput = {
+  weight_kg: 0,
+  reps: 8,
+  is_warmup: false,
+  technique: null,
+  is_one_arm: false,
+};
 
 interface AppState {
   activeExerciseId: number | null;
+  // §17.2 진행 중인 종목 카드의 키. 같은 종목이 한 세션에 여러 카드로 있을 수 있어 종목 id만으로는
+  // 어느 카드인지 알 수 없다. 아직 세트가 없는 새 카드도 키를 먼저 갖는다
+  activeBlockKey: string | null;
   stepper: StepperInput;
   restStartedAt: number | null; // epoch ms — 휴식 카운트업 시작시각
   // §10.2 세트 타겟 — 종목 카드 단위 sticky (값 없음 = 종목 기본 타겟).
   // persist 제외 + endSession에서 초기화 → 세션 간 carry-over 없음
-  targets: Partial<Record<number, TargetCode>>;
+  targets: Partial<Record<number, TargetCode[]>>; // §19 타겟 묶음 (대표가 맨 앞)
   // §15.3 세트 머신 — 종목 카드에서 직접 고른 값. 키 없음 = 고르지 않음(이 세션의 마지막 세트 →
   // 지난번에 쓴 머신 순으로 따른다), null = "머신 없음"을 직접 고름. 타겟과 달리 다음 세션의
   // 기본값은 서버의 지난 기록이 정하므로 여기 값은 세션이 끝나면 버린다
@@ -46,9 +57,9 @@ interface AppState {
   // 설정: 타겟 변경 시 기존 세트 — 물어보기(기본)/항상 적용/적용 안 함 (persist)
   targetBackfill: TargetBackfillMode;
   indirectWeight: IndirectWeight; // 설정: 간접 세트 가중치 (persist) — 고급 분석 '관여 근육 분배'
-  setActiveExercise: (id: number | null) => void;
+  setActiveExercise: (id: number | null, blockKey?: string | null) => void;
   setStepper: (patch: Partial<StepperInput>) => void;
-  setTarget: (exerciseId: number, code: TargetCode | null) => void;
+  setTarget: (exerciseId: number, codes: TargetCode[] | null) => void;
   setMachine: (exerciseId: number, machine: MachineRef | null) => void;
   clearSticky: () => void; // 03:00 경계 통과 등 — 카드 단위 선택(targets·machines)만 초기화
   startRest: (at?: number) => void;
@@ -64,6 +75,7 @@ export const useAppStore = create<AppState>()(
   persist(
     (set) => ({
       activeExerciseId: null,
+      activeBlockKey: null,
       stepper: DEFAULT_STEPPER,
       restStartedAt: null,
       targets: {},
@@ -73,13 +85,14 @@ export const useAppStore = create<AppState>()(
       restTargetSeconds: 120,
       targetBackfill: "ask",
       indirectWeight: 0.5,
-      setActiveExercise: (id) => set({ activeExerciseId: id }),
+      setActiveExercise: (id, blockKey = null) =>
+        set({ activeExerciseId: id, activeBlockKey: id == null ? null : blockKey }),
       setStepper: (patch) => set((s) => ({ stepper: { ...s.stepper, ...patch } })),
-      setTarget: (exerciseId, code) =>
+      setTarget: (exerciseId, codes) =>
         set((s) => {
           const next = { ...s.targets };
-          if (code == null) delete next[exerciseId];
-          else next[exerciseId] = code;
+          if (codes == null || codes.length === 0) delete next[exerciseId];
+          else next[exerciseId] = codes;
           return { targets: next, stickyDate: todayStr() };
         }),
       setMachine: (exerciseId, machine) =>
@@ -94,6 +107,7 @@ export const useAppStore = create<AppState>()(
       endSession: () =>
         set({
           activeExerciseId: null,
+          activeBlockKey: null,
           stepper: DEFAULT_STEPPER,
           restStartedAt: null,
           targets: {},

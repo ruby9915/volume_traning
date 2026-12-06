@@ -39,7 +39,7 @@ export default function ReadOnlySession({ sessionId, userId }: { sessionId: numb
       {s.note ? <p className="mt-1 text-sm text-muted">{s.note}</p> : null}
       <div className="mt-3 flex flex-col gap-3">
         {s.exercises.map((g) => (
-          <div key={g.exercise_id}>
+          <div key={g.block_key}>
             <div className="flex items-baseline justify-between">
               <span className="font-semibold">{g.name_ko}</span>
               <span className="font-numeric text-xs text-muted">{g.sets.length}세트</span>
@@ -48,7 +48,7 @@ export default function ReadOnlySession({ sessionId, userId }: { sessionId: numb
             {machineNamesOf(g) ? <p className="truncate text-[11px] text-faint">{machineNamesOf(g)}</p> : null}
             <p className="mt-0.5 font-numeric text-sm text-muted">
               {g.sets
-                .map((x) => `${x.is_warmup ? "W " : ""}${x.technique ? `[${TECHNIQUE_NAMES_KO[x.technique]}] ` : ""}${x.weight_kg}×${x.reps}${x.target !== g.default_target ? `(${nameOf(x.target)})` : ""}`)
+                .map((x) => `${x.is_warmup ? "W " : ""}${x.technique ? `[${TECHNIQUE_NAMES_KO[x.technique]}] ` : ""}${x.is_one_arm ? "[한팔] " : ""}${x.weight_kg}×${x.reps}${x.target !== g.default_target ? `(${nameOf(x.target)})` : ""}`)
                 .join(" · ")}
             </p>
           </div>
